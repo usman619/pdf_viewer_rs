@@ -1,0 +1,25 @@
+[package]
+name = "pdfv"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-channel = "2.5.0"
+cairo = { version = "0.22", package = "cairo-rs" }
+cpal = "0.18.2"
+crc32fast = "1.5.6"
+gio = "0.22"
+glib = "0.22"
+gtk = { version = "0.11", package = "gtk4", features = ["v4_12"] }
+libc = "0.2.191"
+poppler = { version = "0.26", package = "poppler-rs", features = ["v23_8"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

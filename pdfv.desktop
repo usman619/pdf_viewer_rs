@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PDF Viewer (pdfv)
+Comment=Fast, lightweight PDF viewer with read-aloud
+Exec=pdfv %U
+Icon=x-office-document
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupNotify=true
