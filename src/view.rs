@@ -87,7 +87,8 @@ pub struct State {
     drag: Option<(f64, f64, Option<(i32, f64, f64)>, bool)>,
     pointer: (f64, f64),
     pointer_in: bool,
-    last_zoom_step: i64,
+    pinch_at: i64,
+    pinch_dir: i8,
     zoom0: f64,
     wheel_unit: bool,
     alloc: (i32, i32),
@@ -127,7 +128,8 @@ impl Default for State {
             drag: None,
             pointer: (0.0, 0.0),
             pointer_in: false,
-            last_zoom_step: 0,
+            pinch_at: 0,
+            pinch_dir: 0,
             zoom0: 1.0,
             wheel_unit: true,
             alloc: (0, 0),
@@ -874,6 +876,45 @@ impl PdfView {
         self.zoom_to(base * factor, Some(anchor), false);
     }
 
+    /// One tick of a touchpad pinch. touchegg turns a pinch into a stream of
+    /// Ctrl+KP_Add / Ctrl+KP_Subtract key presses (and flips direction when the
+    /// fingers jitter), so each tick is a small multiplicative step about the
+    /// pointer, the target may only run a little ahead of what is on screen,
+    /// and an immediate reversal is treated as jitter and ignored.
+    pub fn zoom_fine(&self, zoom_in: bool) {
+        let now = glib::monotonic_time();
+        let dir: i8 = if zoom_in { 1 } else { -1 };
+        {
+            let mut st = self.st_mut();
+            if st.pinch_dir != 0 && st.pinch_dir != dir && now - st.pinch_at < 90_000 {
+                if debug() {
+                    eprintln!("[pdfv] pinch: ignored jitter reversal");
+                }
+                return;
+            }
+            st.pinch_dir = dir;
+            st.pinch_at = now;
+        }
+        let actual = self.zoom();
+        let cur = self.st().zoom_target.map(|t| t.0).unwrap_or(actual);
+        let f = if zoom_in { 1.05 } else { 1.0 / 1.05 };
+        let next = (cur * f).clamp(actual / 1.1, actual * 1.1);
+        if debug() {
+            eprintln!("[pdfv] pinch {} actual {:.3} target {:.3} -> {:.3}", if zoom_in { "+" } else { "-" }, actual, cur, next);
+        }
+        let anchor = {
+            let st = self.st();
+            st.pointer_in.then_some(st.pointer)
+        };
+        self.zoom_to(next, anchor, false);
+    }
+
+    /// True while a pinch is in progress or has only just ended.
+    fn pinching(&self) -> bool {
+        let at = self.st().pinch_at;
+        at != 0 && glib::monotonic_time() - at < 400_000
+    }
+
     pub fn set_fit_width(&self) {
         let z = {
             let st = self.st();
@@ -891,30 +932,13 @@ impl PdfView {
         // Snap to pleasant percentages.
         const STEPS: [f64; 17] =
             [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0];
-        let now = glib::monotonic_time();
-        let rapid = {
-            let mut st = self.st_mut();
-            let r = st.last_zoom_step != 0 && now - st.last_zoom_step < 350_000;
-            st.last_zoom_step = now;
-            r
-        };
-        let actual = self.zoom();
-        let cur = self.st().zoom_target.map(|t| t.0).unwrap_or(actual);
-        let next = if rapid {
-            // A pinch (touchegg) sends a stream of key presses: zoom in small
-            // steps and never let the target run far ahead of what is on
-            // screen, so stopping the pinch does not overshoot.
-            let f = if zoom_in { 1.06 } else { 1.0 / 1.06 };
-            (cur * f).clamp(actual / 1.12, actual * 1.12)
+        let cur = self.st().zoom_target.map(|t| t.0).unwrap_or_else(|| self.zoom());
+        let pct = cur / DPI_SCALE;
+        let next = if zoom_in {
+            STEPS.iter().copied().find(|&s| s > pct + 0.01).unwrap_or(pct * 1.2)
         } else {
-            let pct = cur / DPI_SCALE;
-            let n = if zoom_in {
-                STEPS.iter().copied().find(|&s| s > pct + 0.01).unwrap_or(pct * 1.2)
-            } else {
-                STEPS.iter().rev().copied().find(|&s| s < pct - 0.01).unwrap_or(pct / 1.2)
-            };
-            n * DPI_SCALE
-        };
+            STEPS.iter().rev().copied().find(|&s| s < pct - 0.01).unwrap_or(pct / 1.2)
+        } * DPI_SCALE;
         // Keyboard / pinch (touchegg sends Ctrl+KP_Add/Subtract) zoom keeps the
         // content under the mouse pointer fixed; with the pointer outside the
         // view (toolbar buttons) it zooms about the viewport centre.
@@ -1145,6 +1169,10 @@ impl PdfView {
             let wheel = c.unit() == gdk::ScrollUnit::Wheel;
             let discrete = wheel && dx.fract() == 0.0 && dy.fract() == 0.0;
             v.st_mut().wheel_unit = wheel;
+            // Two-finger motion during a pinch also arrives as scroll events.
+            if !wheel && v.pinching() {
+                return glib::Propagation::Stop;
+            }
             // Drop absurd spikes some X11 drivers emit after device switches.
             if wheel && !discrete && (dx.abs() > 12.0 || dy.abs() > 12.0) {
                 return glib::Propagation::Stop;

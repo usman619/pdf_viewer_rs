@@ -447,6 +447,8 @@ impl Window {
         self.action("close", |t| t.win.close());
         self.action("zoom-in", |t| t.view.zoom_step(true));
         self.action("zoom-out", |t| t.view.zoom_step(false));
+        self.action("zoom-in-fine", |t| t.view.zoom_fine(true));
+        self.action("zoom-out-fine", |t| t.view.zoom_fine(false));
         self.action("zoom-fit", |t| t.view.set_fit_width());
         self.action("zoom-reset", |t| t.view.zoom_to(DPI_SCALE, None, false));
         self.action("prev-page", |t| t.view.scroll_to_page(t.view.current_page() - 1, None, true));
@@ -553,8 +555,10 @@ impl Window {
             ("win.find", &["<Ctrl>f", "slash"]),
             ("win.find-next", &["<Ctrl>g", "F3"]),
             ("win.find-prev", &["<Ctrl><Shift>g", "<Shift>F3"]),
-            ("win.zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add", "plus"]),
-            ("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract", "minus"]),
+            ("win.zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "plus"]),
+            ("win.zoom-in-fine", &["<Ctrl>KP_Add"]),
+            ("win.zoom-out", &["<Ctrl>minus", "minus"]),
+            ("win.zoom-out-fine", &["<Ctrl>KP_Subtract"]),
             ("win.zoom-fit", &["<Ctrl>0"]),
             ("win.zoom-reset", &["<Ctrl>1"]),
             ("win.sidebar", &["F9"]),
