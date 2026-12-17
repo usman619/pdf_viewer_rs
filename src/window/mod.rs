@@ -862,7 +862,8 @@ impl Window {
                     ("media-playback-start-symbolic", String::new())
                 }
                 Status::Buffering => ("media-playback-pause-symbolic", "Buffering…".into()),
-                Status::Playing(p) => ("media-playback-pause-symbolic", format!("Reading page {}", p + 1)),
+                Status::Playing(p, Some(eng)) => ("media-playback-pause-symbolic", format!("Reading page {} ({eng})", p + 1)),
+                Status::Playing(p, None) => ("media-playback-pause-symbolic", format!("Reading page {}", p + 1)),
                 Status::Paused => ("media-playback-start-symbolic", "Paused".into()),
                 Status::Error(e) => {
                     t.toast(e);

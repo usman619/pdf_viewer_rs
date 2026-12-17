@@ -5,28 +5,34 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
 ## Features
 - **Smooth scrolling**: mouse wheel is animated; touchpads get native kinetic scrolling. Pages are
   rendered on background threads into GPU textures, and only visible pages (±1) are kept.
-- **Zoom**: Ctrl+wheel, pinch, Ctrl +/-, Ctrl+0 (fit width), Ctrl+1 (100%). Zoom stays anchored at the pointer.
+- **Zoom**: Ctrl+wheel, pinch, Ctrl +/-, Ctrl+0 (fit width), Ctrl+Alt+0 (100%). Zoom stays anchored at the pointer.
   While you zoom, existing textures are scaled, then re-rendered sharp once you stop.
-- **Sidebar** (F9): table of contents, bookmarks, highlights.
-- **Find** (Ctrl+F): runs on a background thread starting at the current page, with case and whole-word
-  options and Enter / Shift+Enter to move between matches.
+- **Tabs & recent files**: open several PDFs in one window (`Ctrl+T` new tab, `Ctrl+O` open in new tab,
+  `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+1..9` jump, middle-click closes).
+  Background tabs release their render caches and worker threads to keep memory low. Recent documents
+  (up to 20, with Clear) appear on the empty-window screen and in the menu.
+- **Sidebar** (F9): table of contents, bookmarks, highlights, search results.
+- **Find** (Ctrl+F): runs on a background thread starting at the current page, with case, whole-word,
+  and **regular expression** (`.*`) options, Enter / Shift+Enter to move between matches, and a clickable
+  **Search Results** list in the sidebar with page numbers and context snippets.
 - **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights**, Ctrl+E **searches the web**.
   Right-click for the context menu. Links in the PDF are clickable.
 - **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position and zoom are remembered per document
   in `~/.local/share/pdfv/state.json`.
 - **Dark mode** (Ctrl+I): dark UI, and pages are inverted with hue rotation so images and colored
   links keep their colors.
-- **Read aloud** (F5 = play/pause, Shift+F5 = stop) with Microsoft Edge neural voices:
+- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices and automatic **offline fallback** (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`):
   - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
     (detected from the page layout); the first chunk is short so speech starts quickly;
   - upcoming chunks are synthesized in parallel while the current one plays;
-  - **gapless playback**: clips are decoded in-process, Edge's built-in silence padding (~0.2 s before and
+  - **gapless playback**: clips are decoded in-process (MP3 and WAV), Edge's built-in silence padding (~0.2 s before and
     ~0.9 s after every clip) is trimmed, and the clips are queued back-to-back into **one continuously open
     audio stream** with natural pauses (~0.15 s between sentences, ~0.33 s after paragraphs). There's no
     per-sentence player start-up, which matters most on Bluetooth headsets;
-  - audio is cached on disk under a **CRC32** key of voice + speed + text, so replaying or going back is instant;
-  - the sentence being spoken is highlighted (timing from Edge subtitles); **Follow** (Ctrl+Shift+L)
+  - audio is cached on disk under a **CRC32** key of engine + voice + speed + text, so replaying or going back is instant;
+  - the sentence being spoken is highlighted (timing from Edge subtitles, or synthesized from sentence length offline); **Follow** (Ctrl+Shift+L)
     turns auto-scroll to the spoken text on or off;
+  - the last spoken position is remembered per document and offered via **Resume** in the read-aloud bar;
   - voice and speed can be changed from the read-aloud bar (speaker button in the header).
 - **Google Drive and other network files**: files on gvfs (GNOME Online Accounts → Google Drive),
   rclone/FUSE, NFS or SMB are streamed into a local cache in 4 MiB sequential reads on a background thread,
@@ -63,11 +69,13 @@ PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnosti
 
 Source layout (`src/`):
 - `main.rs` – application entry.
-- `window/` – main window: `mod.rs` (widgets, actions), `open.rs` (loading, passwords), `sidebar.rs`
-  (contents / bookmarks / highlights, context menu), `search.rs` (find).
+- `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `recent.rs`
+  (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
+  highlights, context menu), `search.rs` (find), `results.rs` (regex matching & sidebar results list).
 - `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
   animation), `draw.rs`, `input.rs` (pointer, touch, keyboard).
 - `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
-  `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing); `audio.rs` is the gapless audio output.
+  `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing), `offline.rs` (piper / espeak-ng fallback
+  & approximate cue synthesis); `audio.rs` is the gapless audio output (MP3 + WAV decoding).
 - `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `store.rs` (settings, bookmarks,
   highlights), `pdf.rs` / `render.rs` (poppler helpers and render pool).

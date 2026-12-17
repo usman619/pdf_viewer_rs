@@ -16,10 +16,12 @@
 //!    optional auto-scroll ("follow").
 
 mod edge;
+mod offline;
 mod text;
 
 pub use self::edge::prune_cache;
 use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, synth, Cue};
+use self::offline::{available_offline, cache_path as offline_cache_path, synth as synth_offline, synthesize_cues};
 use self::text::{chunk_page, chunk_selection, margin_signatures, mask_margins, nearest_char, rects_for, Chunk, PageText};
 use crate::audio::{self, Pcm, Player};
 use crate::pdf::{self, RectF};
@@ -67,7 +69,7 @@ pub const VOICES: &[&str] = &[
 pub enum Status {
     Idle,
     Buffering,
-    Playing(i32),
+    Playing(i32, Option<&'static str>),
     Paused,
     Error(String),
 }
@@ -77,8 +79,8 @@ struct Audio {
     cues: Vec<Cue>,
 }
 
-/// Worker result: decoded clip + raw subtitle text.
-type SynthResult = (u64, usize, Result<(Arc<Pcm>, String), String>);
+/// Worker result: decoded clip, raw subtitle text, and optional offline engine label.
+type SynthResult = (u64, usize, Result<(Arc<Pcm>, String, Option<&'static str>), String>);
 
 #[derive(Default)]
 struct St {
@@ -110,6 +112,9 @@ struct St {
     /// True when speaking only a user selection (stops automatically at end).
     selection_only: bool,
     selection_rects: Vec<(i32, RectF)>,
+    /// True once Edge is unavailable or failed during this session and we fell back to offline TTS.
+    use_offline: bool,
+    engine_label: Option<&'static str>,
 }
 
 type StatusCallback = Rc<dyn Fn(Status)>;
@@ -195,7 +200,8 @@ impl Tts {
             if st.active { st.chunks.get(st.cur).map(|c| (c.page, c.map.first().copied().unwrap_or(0))) } else { None }
         };
         if let Some((page, ch)) = resume {
-            self.start_from(page, ch);
+            let offline = self.st.borrow().use_offline;
+            self.start_from(page, ch, offline);
         }
     }
 
@@ -267,34 +273,55 @@ impl Tts {
         Some(pt)
     }
 
+    /// Verify at least one TTS engine (Edge or offline) is available.
+    /// Returns `Ok(true)` if we should start directly in offline mode.
+    fn check_engine(&self) -> Result<bool, String> {
+        if edge_tts_bin().is_some() {
+            Ok(false)
+        } else if available_offline().is_some() {
+            Ok(true)
+        } else {
+            Err("No TTS engine found — install edge-tts, piper, or espeak-ng".into())
+        }
+    }
+
     /// Start reading at a point on a page (PDF points, top-left origin).
     pub fn start_at(self: &Rc<Self>, page: i32, x: f64, y: f64) {
-        if edge_tts_bin().is_none() {
-            self.status(Status::Error("edge-tts not found — install it with: pip install edge-tts".into()));
-            return;
-        }
+        let offline_only = match self.check_engine() {
+            Ok(o) => o,
+            Err(e) => {
+                self.status(Status::Error(e));
+                return;
+            }
+        };
         let Some(pt) = self.page_text(page) else { return };
         let start = nearest_char(&pt, x, y);
-        self.start_from(page, start);
+        self.start_from(page, start, offline_only);
     }
 
     /// Start reading from a saved `(page, char_idx)` position.
     pub fn start_from_char(self: &Rc<Self>, page: i32, char_idx: usize) {
-        if edge_tts_bin().is_none() {
-            self.status(Status::Error("edge-tts not found — install it with: pip install edge-tts".into()));
-            return;
-        }
+        let offline_only = match self.check_engine() {
+            Ok(o) => o,
+            Err(e) => {
+                self.status(Status::Error(e));
+                return;
+            }
+        };
         let Some(pt) = self.page_text(page) else { return };
         let start = char_idx.min(pt.chars.len().saturating_sub(1));
-        self.start_from(page, start);
+        self.start_from(page, start, offline_only);
     }
 
     /// Speak only the given selected text, then stop automatically.
     pub fn start_selection(self: &Rc<Self>, page: i32, rects: Vec<RectF>, text: &str) {
-        if edge_tts_bin().is_none() {
-            self.status(Status::Error("edge-tts not found — install it with: pip install edge-tts".into()));
-            return;
-        }
+        let offline_only = match self.check_engine() {
+            Ok(o) => o,
+            Err(e) => {
+                self.status(Status::Error(e));
+                return;
+            }
+        };
         let chunks = chunk_selection(page, text);
         if chunks.is_empty() {
             return;
@@ -321,6 +348,8 @@ impl Tts {
             st.paused = false;
             st.selection_only = true;
             st.selection_rects = sel_rects.clone();
+            st.use_offline = offline_only;
+            st.engine_label = if offline_only { available_offline().map(|b| b.display_label()) } else { None };
             st.chunks = chunks;
             st.next_page = page + 1;
             st.cur = 0;
@@ -341,7 +370,7 @@ impl Tts {
         self.st.borrow_mut().poll = Some(id);
     }
 
-    fn start_from(self: &Rc<Self>, page: i32, start: usize) {
+    fn start_from(self: &Rc<Self>, page: i32, start: usize, offline_only: bool) {
         self.stop();
         // One output stream for the whole session (reused across sessions).
         if self.player.borrow().is_none() {
@@ -364,6 +393,8 @@ impl Tts {
             st.generation += 1;
             st.active = true;
             st.paused = false;
+            st.use_offline = offline_only;
+            st.engine_label = if offline_only { available_offline().map(|b| b.display_label()) } else { None };
             st.chunks = chunk_page(&pt, page, start, true, mask.as_deref().map(|m| m.as_slice()));
             st.next_page = page + 1;
             st.cur = 0;
@@ -385,18 +416,18 @@ impl Tts {
     }
 
     pub fn toggle_pause(&self) {
-        let (paused, page) = {
+        let (paused, page, engine) = {
             let mut st = self.st.borrow_mut();
             if !st.active {
                 return;
             }
             st.paused = !st.paused;
-            (st.paused, st.chunks.get(st.cur).map(|c| c.page).unwrap_or(0))
+            (st.paused, st.chunks.get(st.cur).map(|c| c.page).unwrap_or(0), st.engine_label)
         };
         if let Some(p) = self.player.borrow().as_ref() {
             p.set_paused(paused);
         }
-        self.status(if paused { Status::Paused } else { Status::Playing(page) });
+        self.status(if paused { Status::Paused } else { Status::Playing(page, engine) });
     }
 
     pub fn stop(&self) {
@@ -415,6 +446,8 @@ impl Tts {
             st.shown_chunk = None;
             st.selection_only = false;
             st.selection_rects.clear();
+            st.use_offline = false;
+            st.engine_label = None;
             if let Some(id) = st.poll.take() {
                 id.remove();
             }
@@ -498,7 +531,7 @@ impl Tts {
                 return;
             }
             let end = (st.cur + PREFETCH).min(st.chunks.len());
-            let (voice, rate, generation) = (st.voice.clone(), st.rate, st.generation);
+            let (voice, rate, generation, use_offline) = (st.voice.clone(), st.rate, st.generation, st.use_offline);
             for i in st.cur..end {
                 if st.audio.contains_key(&i) || st.inflight.contains(&i) || st.skipped.contains(&i) {
                     continue;
@@ -512,11 +545,32 @@ impl Tts {
                 let tx = self.tx.clone();
                 let voice = voice.clone();
                 std::thread::spawn(move || {
-                    let r = synth(&voice, rate, &text, &mp3, &srt).and_then(|_| {
-                        let pcm = audio::load_clip(&mp3, out_rate)?;
-                        let subs = std::fs::read_to_string(&srt).unwrap_or_default();
-                        Ok((Arc::new(pcm), subs))
-                    });
+                    let run_offline = || -> Result<(Arc<Pcm>, String, Option<&'static str>), String> {
+                        let backend = available_offline().ok_or("No offline TTS engine available")?;
+                        let wav = offline_cache_path(backend.tag(), &backend.voice_id(), rate, &text);
+                        synth_offline(&backend, rate, &text, &wav)?;
+                        let pcm = audio::load_clip(&wav, out_rate)?;
+                        Ok((Arc::new(pcm), String::new(), Some(backend.display_label())))
+                    };
+                    let r = if use_offline {
+                        run_offline()
+                    } else {
+                        match synth(&voice, rate, &text, &mp3, &srt).and_then(|_| {
+                            let pcm = audio::load_clip(&mp3, out_rate)?;
+                            let subs = std::fs::read_to_string(&srt).unwrap_or_default();
+                            Ok((Arc::new(pcm), subs, None))
+                        }) {
+                            Ok(v) => Ok(v),
+                            Err(edge_err) => {
+                                if available_offline().is_some() {
+                                    dbg(|| format!("edge-tts failed ({edge_err}), falling back to offline voice"));
+                                    run_offline().map_err(|_| edge_err)
+                                } else {
+                                    Err(edge_err)
+                                }
+                            }
+                        }
+                    };
                     let _ = tx.send_blocking((generation, i, r));
                 });
             }
@@ -543,7 +597,8 @@ impl Tts {
         }
     }
 
-    fn on_synth(self: &Rc<Self>, generation: u64, idx: usize, res: Result<(Arc<Pcm>, String), String>) {
+    fn on_synth(self: &Rc<Self>, generation: u64, idx: usize, res: Result<(Arc<Pcm>, String, Option<&'static str>), String>) {
+        let out_rate = self.out_rate();
         let mut err = None;
         {
             let mut st = self.st.borrow_mut();
@@ -553,9 +608,18 @@ impl Tts {
             st.inflight.remove(&idx);
             dbg(|| format!("ready #{idx} ok={}", res.is_ok()));
             match res {
-                Ok((pcm, subs)) => {
+                Ok((pcm, subs, engine_label)) => {
+                    if let Some(label) = engine_label {
+                        st.use_offline = true;
+                        st.engine_label = Some(label);
+                    }
                     if let Some(ch) = st.chunks.get(idx) {
-                        let cues = map_cues(ch, &parse_srt(&subs));
+                        let cues = if !subs.is_empty() {
+                            map_cues(ch, &parse_srt(&subs))
+                        } else {
+                            let dur = pcm.samples.len() as f64 / out_rate.max(1) as f64;
+                            synthesize_cues(ch, dur)
+                        };
                         st.audio.insert(idx, Rc::new(Audio { pcm, cues }));
                     }
                 }
@@ -603,7 +667,7 @@ impl Tts {
                                 pos_update = Some((ch.page, ch.map.first().copied().unwrap_or(0)));
                             }
                             if !st.paused {
-                                status = Some(Status::Playing(ch.page));
+                                status = Some(Status::Playing(ch.page, st.engine_label));
                             }
                         }
                     }
