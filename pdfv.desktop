@@ -2,9 +2,10 @@
 Type=Application
 Name=PDF Viewer (pdfv)
 Comment=Fast, lightweight PDF viewer with read-aloud
-Exec=pdfv %U
-Icon=x-office-document
+Exec=/home/usman619/.local/bin/pdfv %U
+Icon=pdfv
 Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;
 StartupNotify=true
+StartupWMClass=io.github.pdfv.Viewer

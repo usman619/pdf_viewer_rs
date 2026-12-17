@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="118" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#786BFF"/>
+      <stop offset="1" stop-color="#4034C9"/>
+    </linearGradient>
+    <linearGradient id="page" x1="39" y1="20" x2="93" y2="104" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E9E9FF"/>
+    </linearGradient>
+    <filter id="shadow" x="24" y="12" width="86" height="110" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <path d="M38 23a7 7 0 0 1 7-7h34l22 22v62a7 7 0 0 1-7 7H45a7 7 0 0 1-7-7V23Z" fill="#17105D" opacity=".3" filter="url(#shadow)"/>
+  <path d="M37 22a7 7 0 0 1 7-7h33l22 22v62a7 7 0 0 1-7 7H44a7 7 0 0 1-7-7V22Z" fill="url(#page)"/>
+  <path d="M77 15v16a6 6 0 0 0 6 6h16L77 15Z" fill="#C7C4FF"/>
+  <path d="M49 48h37M49 58h25M49 68h30" stroke="#B5B4D1" stroke-width="4" stroke-linecap="round"/>
+  <path d="M49 84h13" stroke="#5C50E8" stroke-width="4" stroke-linecap="round"/>
+</svg>

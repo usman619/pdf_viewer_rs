@@ -16,6 +16,7 @@ const APP_ID: &str = "io.github.pdfv.Viewer";
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::HANDLES_OPEN).build();
     app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name("pdfv");
         window::load_css();
         tts::prune_cache();
     });
