@@ -52,3 +52,22 @@ xdg-mime default pdfv.desktop application/pdf   # make it the default PDF app
 `edge-tts` is looked up in `$PATH`, then `~/anaconda3/bin`, `~/miniconda3/bin` and `~/.local/bin`.
 You can override this with `PDFV_EDGE_TTS=/path/to/edge-tts`. The web search engine is set by
 `settings.search_url` in the state file.
+
+## Development
+```sh
+cargo test --release                 # unit tests (text chunking, header/footer detection, layout, store, caches)
+cargo clippy --release --all-targets # should report no warnings
+scripts/stress.sh file.pdf 25        # X11 only: launch + synthetic scroll/zoom, fails on any crash (needs xdotool)
+PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnostics on stderr
+```
+
+Source layout (`src/`):
+- `main.rs` – application entry.
+- `window/` – main window: `mod.rs` (widgets, actions), `open.rs` (loading, passwords), `sidebar.rs`
+  (contents / bookmarks / highlights, context menu), `search.rs` (find).
+- `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
+  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard).
+- `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
+  `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing); `audio.rs` is the gapless audio output.
+- `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `store.rs` (settings, bookmarks,
+  highlights), `pdf.rs` / `render.rs` (poppler helpers and render pool).
