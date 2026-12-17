@@ -59,6 +59,8 @@ pub struct DocState {
     pub highlights: Vec<Highlight>,
     pub last_opened: u64,
     pub name: String,
+    /// Last read-aloud position: (page index, character offset on that page).
+    pub tts_pos: Option<(i32, usize)>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

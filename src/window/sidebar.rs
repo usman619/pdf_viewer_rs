@@ -161,6 +161,7 @@ impl Window {
         self.set_enabled("bookmark-here", ctx.is_some());
         self.set_enabled("copy", sel);
         self.set_enabled("highlight", sel);
+        self.set_enabled("tts-selection", sel);
         self.ctx_menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         self.ctx_menu.popup();
     }

@@ -20,7 +20,7 @@ mod text;
 
 pub use self::edge::prune_cache;
 use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, synth, Cue};
-use self::text::{chunk_page, margin_signatures, mask_margins, nearest_char, rects_for, Chunk, PageText};
+use self::text::{chunk_page, chunk_selection, margin_signatures, mask_margins, nearest_char, rects_for, Chunk, PageText};
 use crate::audio::{self, Pcm, Player};
 use crate::pdf::{self, RectF};
 use crate::view::PdfView;
@@ -107,9 +107,13 @@ struct St {
     poll: Option<glib::SourceId>,
     last_cue: Option<(usize, usize)>,
     shown_chunk: Option<usize>,
+    /// True when speaking only a user selection (stops automatically at end).
+    selection_only: bool,
+    selection_rects: Vec<(i32, RectF)>,
 }
 
 type StatusCallback = Rc<dyn Fn(Status)>;
+type PositionCallback = Rc<dyn Fn(i32, usize)>;
 
 pub struct Tts {
     view: RefCell<PdfView>,
@@ -117,6 +121,7 @@ pub struct Tts {
     player: RefCell<Option<Player>>,
     tx: async_channel::Sender<SynthResult>,
     on_status: RefCell<Option<StatusCallback>>,
+    on_position: RefCell<Option<PositionCallback>>,
 }
 
 impl Tts {
@@ -128,6 +133,7 @@ impl Tts {
             player: RefCell::new(None),
             tx,
             on_status: RefCell::new(None),
+            on_position: RefCell::new(None),
         });
         let weak = Rc::downgrade(&this);
         glib::spawn_future_local(async move {
@@ -142,10 +148,19 @@ impl Tts {
     pub fn connect_status(&self, f: impl Fn(Status) + 'static) {
         *self.on_status.borrow_mut() = Some(Rc::new(f));
     }
+    pub fn connect_position(&self, f: impl Fn(i32, usize) + 'static) {
+        *self.on_position.borrow_mut() = Some(Rc::new(f));
+    }
     fn status(&self, s: Status) {
         let cb = self.on_status.borrow().clone();
         if let Some(cb) = cb {
             cb(s);
+        }
+    }
+    fn emit_position(&self, page: i32, char_idx: usize) {
+        let cb = self.on_position.borrow().clone();
+        if let Some(cb) = cb {
+            cb(page, char_idx);
         }
     }
 
@@ -263,6 +278,69 @@ impl Tts {
         self.start_from(page, start);
     }
 
+    /// Start reading from a saved `(page, char_idx)` position.
+    pub fn start_from_char(self: &Rc<Self>, page: i32, char_idx: usize) {
+        if edge_tts_bin().is_none() {
+            self.status(Status::Error("edge-tts not found — install it with: pip install edge-tts".into()));
+            return;
+        }
+        let Some(pt) = self.page_text(page) else { return };
+        let start = char_idx.min(pt.chars.len().saturating_sub(1));
+        self.start_from(page, start);
+    }
+
+    /// Speak only the given selected text, then stop automatically.
+    pub fn start_selection(self: &Rc<Self>, page: i32, rects: Vec<RectF>, text: &str) {
+        if edge_tts_bin().is_none() {
+            self.status(Status::Error("edge-tts not found — install it with: pip install edge-tts".into()));
+            return;
+        }
+        let chunks = chunk_selection(page, text);
+        if chunks.is_empty() {
+            return;
+        }
+        self.stop();
+        if self.player.borrow().is_none() {
+            match Player::new() {
+                Ok(p) => *self.player.borrow_mut() = Some(p),
+                Err(e) => {
+                    self.status(Status::Error(e));
+                    return;
+                }
+            }
+        }
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.resume_device();
+            p.set_paused(false);
+        }
+        let sel_rects: Vec<(i32, RectF)> = rects.into_iter().map(|r| (page, r)).collect();
+        {
+            let mut st = self.st.borrow_mut();
+            st.generation += 1;
+            st.active = true;
+            st.paused = false;
+            st.selection_only = true;
+            st.selection_rects = sel_rects.clone();
+            st.chunks = chunks;
+            st.next_page = page + 1;
+            st.cur = 0;
+            st.feed = 0;
+            st.buffering = true;
+        }
+        self.view.borrow().set_tts(sel_rects);
+        self.status(Status::Buffering);
+        self.pump();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(30), move || match weak.upgrade() {
+            Some(t) => {
+                t.tick();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+        self.st.borrow_mut().poll = Some(id);
+    }
+
     fn start_from(self: &Rc<Self>, page: i32, start: usize) {
         self.stop();
         // One output stream for the whole session (reused across sessions).
@@ -335,6 +413,8 @@ impl Tts {
             st.skipped.clear();
             st.last_cue = None;
             st.shown_chunk = None;
+            st.selection_only = false;
+            st.selection_rects.clear();
             if let Some(id) = st.poll.take() {
                 id.remove();
             }
@@ -386,6 +466,9 @@ impl Tts {
     }
 
     fn ensure_chunks(&self) {
+        if self.st.borrow().selection_only {
+            return;
+        }
         loop {
             let (need, next, n) = {
                 let st = self.st.borrow();
@@ -501,6 +584,7 @@ impl Tts {
             None => return,
         };
         let mut status = None;
+        let mut pos_update: Option<(i32, usize)> = None;
         let mut show: Option<(i32, Vec<RectF>)> = None;
         let mut finished = false;
         {
@@ -514,12 +598,19 @@ impl Tts {
                         st.cur = id;
                         st.buffering = false;
                         st.last_cue = None;
-                        if !st.paused {
-                            status = Some(Status::Playing(st.chunks.get(id).map(|c| c.page).unwrap_or(0)));
+                        if let Some(ch) = st.chunks.get(id) {
+                            if !st.selection_only {
+                                pos_update = Some((ch.page, ch.map.first().copied().unwrap_or(0)));
+                            }
+                            if !st.paused {
+                                status = Some(Status::Playing(ch.page));
+                            }
                         }
                     }
                     // Highlight the sentence being spoken (or the whole chunk).
-                    if let (Some(a), Some(ch)) = (st.audio.get(&id).cloned(), st.chunks.get(id)) {
+                    if !st.selection_only
+                        && let (Some(a), Some(ch)) = (st.audio.get(&id).cloned(), st.chunks.get(id))
+                    {
                         let page = ch.page;
                         let cue = a.cues.iter().position(|c| t >= c.start && t < c.end);
                         let key = (id, cue.map(|c| c + 1).unwrap_or(0));
@@ -536,7 +627,7 @@ impl Tts {
                 None => {
                     // Queue ran dry: either buffering or finished.
                     let next = st.feed;
-                    let more_pages = st.doc.as_ref().is_some_and(|d| st.next_page < d.n_pages());
+                    let more_pages = !st.selection_only && st.doc.as_ref().is_some_and(|d| st.next_page < d.n_pages());
                     if next >= st.chunks.len() && !more_pages && st.inflight.is_empty() {
                         finished = true;
                     } else if !st.buffering {
@@ -551,6 +642,9 @@ impl Tts {
         if finished {
             self.stop();
             return;
+        }
+        if let Some((page, ch)) = pos_update {
+            self.emit_position(page, ch);
         }
         if let Some(s) = status {
             self.status(s);

@@ -22,6 +22,7 @@ pub(super) struct Tab {
     pub search: Search,
     pub ctx: Option<(i32, f64, f64)>,
     pub ctx_hl: Option<usize>,
+    pub tts_prompted: bool,
     pub tab_widget: gtk::Box,
     pub tab_label: gtk::Label,
 }
@@ -170,6 +171,7 @@ impl Window {
             search: Search::default(),
             ctx: None,
             ctx_hl: None,
+            tts_prompted: false,
             tab_widget,
             tab_label,
         };
@@ -341,6 +343,7 @@ impl Window {
         self.refresh_bookmarks();
         self.refresh_highlights();
         self.update_doc_actions();
+        self.update_tts_resume_button();
         if has_doc {
             view.grab_focus();
         }

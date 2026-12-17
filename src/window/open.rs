@@ -206,6 +206,7 @@ impl Window {
             tab.key = Some(key.clone());
             tab.local = Some(local);
             tab.password = password;
+            tab.tts_prompted = false;
         }
         let doc_title = doc.title().map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
         // Drive files mounted via gvfs/FUSE are often named by their ID; prefer the PDF title.
@@ -228,6 +229,7 @@ impl Window {
             self.refresh_bookmarks();
             self.refresh_highlights();
             self.update_doc_actions();
+            self.update_tts_resume_button();
             view.grab_focus();
             if self.search_bar.is_search_mode() && !self.search_entry.text().is_empty() {
                 self.start_search();

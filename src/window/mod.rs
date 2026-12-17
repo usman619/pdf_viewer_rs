@@ -103,6 +103,7 @@ pub struct Window {
     toast_label: gtk::Label,
     tts_btn: gtk::ToggleButton,
     tts_play: gtk::Button,
+    tts_resume_btn: gtk::Button,
     tts_status: gtk::Label,
     follow_btn: gtk::ToggleButton,
     ctx_menu: gtk::PopoverMenu,
@@ -195,6 +196,8 @@ impl Window {
         menu.append_section(None, &m1);
         let m2 = gio::Menu::new();
         m2.append(Some("Read Aloud"), Some("win.tts-toggle"));
+        m2.append(Some("Resume Reading"), Some("win.tts-resume"));
+        m2.append(Some("Read Selection"), Some("win.tts-selection"));
         m2.append(Some("Follow Read-Aloud"), Some("win.tts-follow"));
         m2.append(Some("Skip Header & Footer"), Some("win.tts-skip-margins"));
         menu.append_section(None, &m2);
@@ -343,6 +346,13 @@ impl Window {
         tts_prev.set_action_name(Some("win.tts-prev"));
         let tts_next = icon_btn("media-skip-forward-symbolic", "Next sentence");
         tts_next.set_action_name(Some("win.tts-next"));
+        let tts_resume_btn = gtk::Button::builder()
+            .label("Resume")
+            .tooltip_text("Resume reading from last spoken position")
+            .css_classes(["suggested-action"])
+            .visible(false)
+            .build();
+        tts_resume_btn.set_action_name(Some("win.tts-resume"));
         let follow_btn = gtk::ToggleButton::builder().label("Follow").tooltip_text("Auto-scroll to the spoken text (Ctrl+Shift+L)").active(settings.follow).build();
         follow_btn.set_action_name(Some("win.tts-follow"));
         let skip_btn = gtk::CheckButton::builder()
@@ -366,6 +376,7 @@ impl Window {
             controls.append(b);
         }
         tbox.append(&controls);
+        tbox.append(&tts_resume_btn);
         tbox.append(&follow_btn);
         tbox.append(&skip_btn);
         tbox.append(&tts_status);
@@ -397,6 +408,7 @@ impl Window {
         ctx_model.append_section(None, &c2);
         let c3 = gio::Menu::new();
         c3.append(Some("Read Aloud From Here"), Some("win.tts-here"));
+        c3.append(Some("Read Selection"), Some("win.tts-selection"));
         c3.append(Some("Bookmark This Spot"), Some("win.bookmark-here"));
         ctx_model.append_section(None, &c3);
         let ctx_menu = gtk::PopoverMenu::from_model(Some(&ctx_model));
@@ -438,6 +450,7 @@ impl Window {
             toast_label,
             tts_btn,
             tts_play,
+            tts_resume_btn,
             tts_status,
             follow_btn,
             ctx_menu,
@@ -519,7 +532,7 @@ impl Window {
             self.set_enabled(a, has);
         }
         let sel = self.active_view().selection().is_some();
-        for a in ["copy", "highlight"] {
+        for a in ["copy", "highlight", "tts-selection"] {
             self.set_enabled(a, sel);
         }
     }
@@ -646,6 +659,8 @@ impl Window {
             }
         });
         self.action("tts-toggle", |t| t.tts_toggle());
+        self.action("tts-resume", |t| t.tts_resume());
+        self.action("tts-selection", |t| t.tts_selection());
         self.action("tts-stop", |t| {
             t.tts.stop();
             t.st.borrow_mut().tts_tab = None;
@@ -715,6 +730,7 @@ impl Window {
             ("win.highlight", &["<Ctrl>h"]),
             ("win.web-search", &["<Ctrl>e"]),
             ("win.tts-toggle", &["F5"]),
+            ("win.tts-selection", &["<Ctrl>F5"]),
             ("win.tts-stop", &["<Shift>F5"]),
             ("win.tts-follow", &["<Ctrl><Shift>l"]),
             ("win.goto-page", &["<Ctrl>l"]),
@@ -855,6 +871,18 @@ impl Window {
             };
             t.tts_play.set_icon_name(icon);
             t.tts_status.set_text(&text);
+            t.update_tts_resume_button();
+        });
+        let w = self.weak();
+        self.tts.connect_position(move |page, ch| {
+            let Some(t) = w.upgrade() else { return };
+            let key = {
+                let st = t.st.borrow();
+                st.tts_tab.and_then(|id| st.tab(id)).and_then(|tab| tab.key.clone())
+            };
+            if let Some(key) = key {
+                store::update_doc(&key, |d| d.tts_pos = Some((page, ch)));
+            }
         });
         let w = self.weak();
         voice_dd.connect_selected_notify(move |dd| {
@@ -935,6 +963,43 @@ impl Window {
 
     // ------------------------------------------------------------ read aloud
 
+    pub(super) fn update_tts_resume_button(&self) {
+        let saved = self
+            .st
+            .borrow()
+            .active()
+            .and_then(|t| t.key.as_ref())
+            .and_then(|k| store::doc(k).tts_pos);
+        let show = saved.is_some() && !self.tts.is_active();
+        if let Some((page, _)) = saved {
+            self.tts_resume_btn.set_label(&format!("Resume p. {}", page + 1));
+            self.tts_resume_btn.set_tooltip_text(Some(&format!("Resume reading from page {}", page + 1)));
+        }
+        self.tts_resume_btn.set_visible(show);
+        self.set_enabled("tts-resume", saved.is_some());
+    }
+
+    fn tts_resume(self: &Rc<Self>) {
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
+        let Some((page, ch)) = store::doc(&key).tts_pos else { return };
+        self.tts_btn.set_active(true);
+        if let Some(tab) = self.st.borrow_mut().active_mut() {
+            tab.tts_prompted = true;
+        }
+        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+        self.tts.start_from_char(page, ch);
+    }
+
+    fn tts_selection(self: &Rc<Self>) {
+        let Some((page, rects, text)) = self.active_view().selection() else { return };
+        if text.trim().is_empty() {
+            return;
+        }
+        self.tts_btn.set_active(true);
+        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+        self.tts.start_selection(page, rects, &text);
+    }
+
     fn tts_toggle(self: &Rc<Self>) {
         if !self.has_doc() {
             return;
@@ -945,13 +1010,33 @@ impl Window {
             return;
         }
         let view = self.active_view();
-        let (p, x, y) = match view.selection() {
-            Some((p, rects, _)) => {
-                let r = rects.first().copied().unwrap_or_default();
-                (p, r.x1, r.y1 + 1.0)
+        if let Some((p, rects, _)) = view.selection() {
+            let r = rects.first().copied().unwrap_or_default();
+            self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+            self.tts.start_at(p, r.x1, r.y1 + 1.0);
+            return;
+        }
+        // Offer "Resume reading" once per tab if a saved spoken position exists.
+        let saved = {
+            let mut st = self.st.borrow_mut();
+            if let Some(tab) = st.active_mut()
+                && !tab.tts_prompted
+                && let Some(key) = &tab.key
+                && let Some((page, _)) = store::doc(key).tts_pos
+            {
+                tab.tts_prompted = true;
+                Some(page)
+            } else {
+                None
             }
-            None => view.top_point(),
         };
+        if let Some(page) = saved {
+            self.update_tts_resume_button();
+            self.tts_status.set_text(&format!("Saved position on page {} — click Resume or press F5 to start here", page + 1));
+            self.tts_resume_btn.grab_focus();
+            return;
+        }
+        let (p, x, y) = view.top_point();
         self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
         self.tts.start_at(p, x, y);
     }
@@ -975,6 +1060,7 @@ impl Window {
             ("F9", "Toggle sidebar"),
             ("Ctrl+I", "Dark mode"),
             ("F5 / Shift+F5", "Read aloud: play-pause / stop"),
+            ("Ctrl+F5", "Read selection only"),
             ("Ctrl+Shift+L", "Follow read-aloud on/off"),
             ("Ctrl+L", "Go to page"),
             ("Space, PgUp/PgDn, arrows, j/k", "Scroll"),

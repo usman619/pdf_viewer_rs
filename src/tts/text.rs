@@ -157,7 +157,11 @@ pub fn chunk_page(pt: &PageText, page: i32, start: usize, first: bool, skip: Opt
     out
 }
 
-/// Text lines lying in the top/bottom 10% of the page:
+/// Clean and split a user-selected text snippet into speakable chunks.
+pub fn chunk_selection(page: i32, text: &str) -> Vec<Chunk> {
+    let pt = PageText { chars: text.chars().collect(), rects: vec![], height: 0.0 };
+    chunk_page(&pt, page, 0, true, None)
+}
 /// (char start, char end, signature). The signature ignores digits, case and
 /// punctuation so "Page 547" and "Page 548" compare equal.
 fn margin_lines(pt: &PageText) -> Vec<(usize, usize, String)> {
@@ -360,5 +364,15 @@ mod tests {
         let r = rects_for(&ch, &pt, 0, 11);
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].x1, r[0].x2), (0.0, 50.0));
+    }
+
+    #[test]
+    fn chunk_selection_cleans_and_splits() {
+        let chunks = chunk_selection(3, "Hello exam-\nple world. Second sentence here.");
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| c.page == 3));
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("example world."));
+        assert!(joined.contains("Second sentence here."));
     }
 }
