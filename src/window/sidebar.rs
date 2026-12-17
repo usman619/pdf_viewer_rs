@@ -100,25 +100,40 @@ impl Window {
     pub(super) fn refresh_highlights(self: &Rc<Self>) {
         self.hl_list.remove_all();
         let Some(key) = self.st.borrow().key.clone() else { return };
-        let hls = store::doc(&key).highlights;
-        self.view.set_highlights(
-            hls.iter().map(|h| (h.page, h.rects.iter().map(|r| RectF::new(r[0], r[1], r[2], r[3])).collect())).collect(),
-        );
-        if hls.is_empty() {
-            self.hl_list.append(&gtk::Label::builder().label("Select text and press Ctrl+H").css_classes(["dim-label"]).margin_top(12).build());
+        let store_hls = store::doc(&key).highlights;
+        let entries = {
+            let mut st = self.st.borrow_mut();
+            let merged = crate::highlights::merge_highlights(&store_hls, &st.pdf_highlights);
+            st.hl_entries = merged.clone();
+            merged
+        };
+        self.view.set_highlights(entries.iter().map(|e| e.to_view()).collect());
+        if entries.is_empty() {
+            self.hl_list.append(
+                &gtk::Label::builder()
+                    .label("Select text and press Ctrl+H")
+                    .css_classes(["dim-label"])
+                    .margin_top(12)
+                    .build(),
+            );
         }
-        for (i, h) in hls.iter().enumerate() {
-            let text: String = h.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
-            let row = self.list_row(&format!("p. {} · {}", h.page + 1, text), move |t| t.remove_highlight(i));
-            self.hl_list.append(&row);
+        for entry in &entries {
+            self.hl_list.append(&self.highlight_row(entry));
         }
     }
 
     pub(super) fn add_highlight(self: &Rc<Self>) {
         let Some(key) = self.st.borrow().key.clone() else { return };
         let Some((page, rects, text)) = self.view.selection() else { return };
+        let color = store::settings().highlight_color;
         store::update_doc(&key, |d| {
-            d.highlights.push(Highlight { page, rects: rects.iter().map(|r| [r.x1, r.y1, r.x2, r.y2]).collect(), text });
+            d.highlights.push(Highlight {
+                page,
+                rects: rects.iter().map(|r| [r.x1, r.y1, r.x2, r.y2]).collect(),
+                text,
+                color,
+                note: String::new(),
+            });
             d.highlights.sort_by(|a, b| {
                 let ya = a.rects.first().map(|r| r[1]).unwrap_or(0.0);
                 let yb = b.rects.first().map(|r| r[1]).unwrap_or(0.0);
@@ -153,7 +168,10 @@ impl Window {
             st.ctx_hl = hl;
         }
         let sel = self.view.selection().is_some();
-        self.set_enabled("remove-highlight", hl.is_some());
+        let editable_hl = self.ctx_store_highlight().is_some();
+        self.set_enabled("remove-highlight", editable_hl);
+        self.set_enabled("edit-highlight-note", editable_hl);
+        self.set_enabled("recolor-highlight", editable_hl);
         self.set_enabled("tts-here", ctx.is_some());
         self.set_enabled("bookmark-here", ctx.is_some());
         self.set_enabled("copy", sel);

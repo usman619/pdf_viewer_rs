@@ -122,13 +122,6 @@ impl Window {
         let ds = store::doc(&key);
         let restore = (ds.last_opened > 0).then_some((ds.page, ds.frac));
         self.view.load(uri.as_str(), password.clone(), doc.clone(), restore, ds.zoom);
-        {
-            let mut st = self.st.borrow_mut();
-            st.key = Some(key.clone());
-            st.local = Some(local);
-            st.password = password;
-        }
-        store::update_doc(&key, |d| d.last_opened = store::now());
         let doc_title = doc.title().map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
         // Drive files mounted via gvfs/FUSE are often named by their ID; prefer the PDF title.
         let looks_like_id = !name.contains('.') && !name.contains(' ') && name.len() >= 20;
@@ -136,6 +129,16 @@ impl Window {
             (Some(t), true) => t.clone(),
             _ => name,
         };
+        let pdf_highlights = pdf::document_highlights(&doc);
+        {
+            let mut st = self.st.borrow_mut();
+            st.key = Some(key.clone());
+            st.local = Some(local);
+            st.password = password;
+            st.display_name = name.clone();
+            st.pdf_highlights = pdf_highlights;
+        }
+        store::update_doc(&key, |d| d.last_opened = store::now());
         self.title.set_text(&name);
         self.title.set_tooltip_text(doc_title.as_deref());
         self.win.set_title(Some(&format!("{name} — PDF Viewer")));
