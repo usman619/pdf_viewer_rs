@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod draw;
+mod history;
 mod input;
 mod layout;
 mod motion;
@@ -97,6 +98,8 @@ pub struct State {
     pointer_in: bool,
     pinch_at: i64,
     pinch_dir: i8,
+    /// Recent touchpad scrolling (undone when it turns out to be a pinch).
+    scroll_history: history::ScrollHistory,
     zoom0: f64,
     wheel_unit: bool,
     alloc: (i32, i32),
@@ -138,6 +141,7 @@ impl Default for State {
             pointer_in: false,
             pinch_at: 0,
             pinch_dir: 0,
+            scroll_history: Default::default(),
             zoom0: 1.0,
             wheel_unit: true,
             alloc: (0, 0),

@@ -44,6 +44,26 @@ impl PdfView {
         }
         let (x, y) = self.scroll_pos();
         self.set_scroll(x + dx, y + dy);
+        let (nx, ny) = self.scroll_pos();
+        self.st_mut().scroll_history.push(glib::monotonic_time(), nx - x, ny - y);
+    }
+
+    /// A pinch has just been recognised: take back the scrolling its first
+    /// finger movements caused (see `history`).
+    fn undo_pinch_scroll(&self) {
+        let (dx, dy) = {
+            let mut st = self.st_mut();
+            st.target = None;
+            st.velocity = (0.0, 0.0);
+            st.scroll_history.take_recent(glib::monotonic_time())
+        };
+        if dx != 0.0 || dy != 0.0 {
+            if debug() {
+                eprintln!("[pdfv] pinch: undoing preceding scroll ({dx:.0},{dy:.0})");
+            }
+            let (x, y) = self.scroll_pos();
+            self.set_scroll(x - dx, y - dy);
+        }
     }
 
     pub(super) fn start_momentum(&self, vx: f64, vy: f64) {
@@ -214,6 +234,9 @@ impl PdfView {
     pub fn zoom_fine(&self, zoom_in: bool) {
         let now = glib::monotonic_time();
         let dir: i8 = if zoom_in { 1 } else { -1 };
+        if !self.pinching() {
+            self.undo_pinch_scroll();
+        }
         {
             let mut st = self.st_mut();
             if st.pinch_dir != 0 && st.pinch_dir != dir && now - st.pinch_at < 90_000 {
