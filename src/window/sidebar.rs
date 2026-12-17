@@ -1,0 +1,181 @@
+//! Sidebar lists (contents, bookmarks, highlights), context menu and web search.
+
+use super::*;
+
+impl Window {
+    // ------------------------------------------------------------ sidebar
+
+    pub(super) fn row_label(text: &str, indent: u32) -> gtk::Label {
+        gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .margin_start(4 + indent as i32 * 14)
+            .tooltip_text(text)
+            .hexpand(true)
+            .build()
+    }
+
+    pub(super) fn build_outline(&self, doc: &poppler::Document) {
+        self.outline_list.remove_all();
+        let items = pdf::outline(doc);
+        if items.is_empty() {
+            let l = gtk::Label::builder().label("This document has no table of contents").wrap(true).css_classes(["dim-label"]).margin_top(12).build();
+            self.outline_list.append(&l);
+        }
+        let mut dests = Vec::with_capacity(items.len());
+        for it in items {
+            let label = Self::row_label(&it.title, it.depth);
+            if it.depth == 0 {
+                label.add_css_class("toc-top");
+            }
+            self.outline_list.append(&label);
+            dests.push(it.dest);
+        }
+        self.st.borrow_mut().outline = dests;
+    }
+
+    pub(super) fn list_row(self: &Rc<Self>, text: &str, on_delete: impl Fn(&Rc<Self>) + 'static) -> gtk::Box {
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        b.append(&Self::row_label(text, 0));
+        let del = gtk::Button::builder().icon_name("user-trash-symbolic").css_classes(["flat"]).tooltip_text("Remove").valign(gtk::Align::Center).build();
+        let w = self.weak();
+        del.connect_clicked(move |_| {
+            if let Some(t) = w.upgrade() {
+                on_delete(&t);
+            }
+        });
+        b.append(&del);
+        b
+    }
+
+    pub(super) fn refresh_bookmarks(self: &Rc<Self>) {
+        self.bm_list.remove_all();
+        let Some(key) = self.st.borrow().key.clone() else { return };
+        let bms = store::doc(&key).bookmarks;
+        if bms.is_empty() {
+            self.bm_list.append(&gtk::Label::builder().label("No bookmarks yet (Ctrl+D)").css_classes(["dim-label"]).margin_top(12).build());
+        }
+        for (i, b) in bms.iter().enumerate() {
+            let k = key.clone();
+            let row = self.list_row(&b.label, move |t| {
+                store::update_doc(&k, |d| {
+                    if i < d.bookmarks.len() {
+                        d.bookmarks.remove(i);
+                    }
+                });
+                t.refresh_bookmarks();
+            });
+            self.bm_list.append(&row);
+        }
+    }
+
+    pub(super) fn add_bookmark(self: &Rc<Self>, page: i32, y: f64) {
+        let Some(key) = self.st.borrow().key.clone() else { return };
+        let snippet = self
+            .view
+            .document()
+            .and_then(|d| d.page(page))
+            .and_then(|p| {
+                let (w, h) = p.size();
+                let mut r = poppler::Rectangle::new();
+                r.set_x1(0.0);
+                r.set_x2(w);
+                r.set_y1(y);
+                r.set_y2((y + 60.0).min(h));
+                p.selected_text(poppler::SelectionStyle::Line, &mut r)
+            })
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let snippet: String = snippet.chars().take(48).collect();
+        let label = if snippet.is_empty() { format!("Page {}", page + 1) } else { format!("p. {} · {}", page + 1, snippet) };
+        store::update_doc(&key, |d| {
+            d.bookmarks.push(Bookmark { page, y, label });
+            d.bookmarks.sort_by(|a, b| (a.page, a.y).partial_cmp(&(b.page, b.y)).unwrap_or(std::cmp::Ordering::Equal));
+        });
+        self.refresh_bookmarks();
+        self.toast(&format!("Bookmarked page {}", page + 1));
+    }
+
+    pub(super) fn refresh_highlights(self: &Rc<Self>) {
+        self.hl_list.remove_all();
+        let Some(key) = self.st.borrow().key.clone() else { return };
+        let hls = store::doc(&key).highlights;
+        self.view.set_highlights(
+            hls.iter().map(|h| (h.page, h.rects.iter().map(|r| RectF::new(r[0], r[1], r[2], r[3])).collect())).collect(),
+        );
+        if hls.is_empty() {
+            self.hl_list.append(&gtk::Label::builder().label("Select text and press Ctrl+H").css_classes(["dim-label"]).margin_top(12).build());
+        }
+        for (i, h) in hls.iter().enumerate() {
+            let text: String = h.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            let row = self.list_row(&format!("p. {} · {}", h.page + 1, text), move |t| t.remove_highlight(i));
+            self.hl_list.append(&row);
+        }
+    }
+
+    pub(super) fn add_highlight(self: &Rc<Self>) {
+        let Some(key) = self.st.borrow().key.clone() else { return };
+        let Some((page, rects, text)) = self.view.selection() else { return };
+        store::update_doc(&key, |d| {
+            d.highlights.push(Highlight { page, rects: rects.iter().map(|r| [r.x1, r.y1, r.x2, r.y2]).collect(), text });
+            d.highlights.sort_by(|a, b| {
+                let ya = a.rects.first().map(|r| r[1]).unwrap_or(0.0);
+                let yb = b.rects.first().map(|r| r[1]).unwrap_or(0.0);
+                (a.page, ya).partial_cmp(&(b.page, yb)).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        });
+        self.view.clear_selection();
+        self.refresh_highlights();
+    }
+
+    pub(super) fn remove_highlight(self: &Rc<Self>, i: usize) {
+        let Some(key) = self.st.borrow().key.clone() else { return };
+        store::update_doc(&key, |d| {
+            if i < d.highlights.len() {
+                d.highlights.remove(i);
+            }
+        });
+        self.refresh_highlights();
+    }
+
+    // ------------------------------------------------------------ context menu / web
+
+    pub(super) fn show_context_menu(self: &Rc<Self>, x: f64, y: f64) {
+        if !self.has_doc() {
+            return;
+        }
+        let ctx = self.view.point_at(x, y);
+        let hl = self.view.highlight_at(x, y);
+        {
+            let mut st = self.st.borrow_mut();
+            st.ctx = ctx;
+            st.ctx_hl = hl;
+        }
+        let sel = self.view.selection().is_some();
+        self.set_enabled("remove-highlight", hl.is_some());
+        self.set_enabled("tts-here", ctx.is_some());
+        self.set_enabled("bookmark-here", ctx.is_some());
+        self.set_enabled("copy", sel);
+        self.set_enabled("highlight", sel);
+        self.ctx_menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        self.ctx_menu.popup();
+    }
+
+    pub(super) fn web_search(self: &Rc<Self>) {
+        let text = self
+            .view
+            .selection()
+            .map(|s| s.2)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.search_entry.text().to_string());
+        let q = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if q.is_empty() {
+            self.toast("Select some text to search the web");
+            return;
+        }
+        let q: String = q.chars().take(300).collect();
+        let url = store::settings().search_url.replace("%s", &glib::Uri::escape_string(&q, None, false));
+        gtk::UriLauncher::new(&url).launch(Some(&self.win), gio::Cancellable::NONE, |_| {});
+    }
+}

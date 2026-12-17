@@ -69,8 +69,8 @@ fn run(uri: &str, tx: &async_channel::Sender<LoadMsg>, cancel: &gio::Cancellable
     let file = gio::File::for_uri(uri);
 
     // Fast path: ordinary local file.
-    if let Some(p) = file.path() {
-        if !is_slow_path(&p) {
+    if let Some(p) = file.path()
+        && !is_slow_path(&p) {
             if !p.is_file() {
                 return Err(format!("File not found: {}", p.display()));
             }
@@ -78,7 +78,6 @@ fn run(uri: &str, tx: &async_channel::Sender<LoadMsg>, cancel: &gio::Cancellable
             let _ = tx.send_blocking(LoadMsg::Ready { local: p, name });
             return Ok(());
         }
-    }
 
     let _ = tx.send_blocking(LoadMsg::Status("Connecting…".into()));
     let info = file
@@ -137,7 +136,7 @@ fn run(uri: &str, tx: &async_channel::Sender<LoadMsg>, cancel: &gio::Cancellable
         return Err(e);
     }
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
-    prune(&dir, &dest);
+    crate::cache::prune_lru(&dir, CACHE_LIMIT, Some(&dest));
     let _ = tx.send_blocking(LoadMsg::Ready { local: dest, name });
     Ok(())
 }
@@ -148,25 +147,19 @@ fn touch(p: &Path) {
     }
 }
 
-/// Keep the document cache under CACHE_LIMIT, removing least recently used files.
-fn prune(dir: &Path, keep: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some((m.modified().ok()?, m.len(), e.path()))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    files.sort();
-    for (_, len, p) in files {
-        if total <= CACHE_LIMIT {
-            break;
-        }
-        if p != keep {
-            let _ = std::fs::remove_file(&p);
-            total -= len;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_mounts_are_slow() {
+        assert!(is_slow_path(Path::new("/run/user/1000/gvfs/google-drive:host=x/file.pdf")));
+        assert!(is_slow_path(Path::new("/home/u/google-drive/file.pdf")));
+    }
+
+    #[test]
+    fn local_files_are_not_slow() {
+        assert!(!is_slow_path(Path::new("/nonexistent/file.pdf")));
+        assert!(!is_slow_path(&std::env::temp_dir()));
     }
 }

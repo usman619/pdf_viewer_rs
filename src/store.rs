@@ -76,8 +76,8 @@ impl Store {
         std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    fn save(&mut self) {
-        // Forget positions of old documents but never ones with user data.
+    /// Forget positions of old documents but never ones with user data.
+    fn prune_docs(&mut self) {
         if self.docs.len() > 500 {
             let mut v: Vec<(u64, String)> = self
                 .docs
@@ -90,6 +90,10 @@ impl Store {
                 self.docs.remove(&k);
             }
         }
+    }
+
+    fn save(&mut self) {
+        self.prune_docs();
         let p = path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -155,4 +159,44 @@ pub fn save_now() {
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_or_partial_state_files_still_load() {
+        let s: Store = serde_json::from_str(r#"{"settings":{"dark":true},"docs":{"a":{"page":4}}}"#).unwrap();
+        assert!(s.settings.dark);
+        assert_eq!(s.settings.voice, "en-US-AriaNeural"); // default filled in
+        assert!(s.settings.skip_margins);
+        assert_eq!(s.docs["a"].page, 4);
+        assert!(s.docs["a"].bookmarks.is_empty());
+    }
+
+    #[test]
+    fn roundtrips_user_data() {
+        let mut s = Store::default();
+        let d = s.docs.entry("k".into()).or_default();
+        d.bookmarks.push(Bookmark { page: 2, y: 10.5, label: "x".into() });
+        d.highlights.push(Highlight { page: 1, rects: vec![[1.0, 2.0, 3.0, 4.0]], text: "t".into() });
+        let back: Store = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back.docs["k"].bookmarks[0].label, "x");
+        assert_eq!(back.docs["k"].highlights[0].rects[0], [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn pruning_keeps_documents_with_user_data() {
+        let mut s = Store::default();
+        for i in 0..600u64 {
+            s.docs.insert(format!("d{i}"), DocState { last_opened: i, ..Default::default() });
+        }
+        s.docs.get_mut("d0").unwrap().bookmarks.push(Bookmark { page: 0, y: 0.0, label: String::new() });
+        s.prune_docs();
+        assert!(s.docs.len() <= 401);
+        assert!(s.docs.contains_key("d0"), "bookmarked doc must survive");
+        assert!(s.docs.contains_key("d599"), "recent doc must survive");
+        assert!(!s.docs.contains_key("d1"), "oldest plain doc is dropped");
+    }
 }

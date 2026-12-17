@@ -59,6 +59,9 @@ pub struct Callbacks {
     pub context_menu: Option<Rc<dyn Fn(f64, f64)>>,
 }
 
+/// Pointer drag: (start x, start y, start point on a page, moved past threshold).
+type Drag = (f64, f64, Option<(i32, f64, f64)>, bool);
+
 pub struct State {
     doc: Option<poppler::Document>,
     sizes: Vec<(f64, f64)>,
@@ -89,7 +92,7 @@ pub struct State {
     ticking: bool,
     last_frame: i64,
     render_timer: Option<glib::SourceId>,
-    drag: Option<(f64, f64, Option<(i32, f64, f64)>, bool)>,
+    drag: Option<Drag>,
     pointer: (f64, f64),
     pointer_in: bool,
     pinch_at: i64,
@@ -468,11 +471,10 @@ impl PdfView {
                 st.ys.get(p as usize).map(|y| y + frac * st.sizes[p as usize].1 * st.zoom).unwrap_or(0.0)
             };
             self.set_scroll(0.0, y);
-        } else if let Some(a) = anchor {
-            if old_alloc.0 != w || (old_zoom - zoom).abs() > 1e-9 {
+        } else if let Some(a) = anchor
+            && (old_alloc.0 != w || (old_zoom - zoom).abs() > 1e-9) {
                 self.apply_anchor(a, w as f64 / 2.0, 0.0);
             }
-        }
         let mut c = self.first_child();
         while let Some(child) = c {
             if let Some(p) = child.downcast_ref::<gtk::Popover>() {

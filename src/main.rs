@@ -1,4 +1,5 @@
 mod audio;
+mod cache;
 mod loader;
 mod pdf;
 mod render;

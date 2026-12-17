@@ -109,12 +109,14 @@ struct St {
     shown_chunk: Option<usize>,
 }
 
+type StatusCallback = Rc<dyn Fn(Status)>;
+
 pub struct Tts {
     view: PdfView,
     st: RefCell<St>,
     player: RefCell<Option<Player>>,
     tx: async_channel::Sender<SynthResult>,
-    on_status: RefCell<Option<Rc<dyn Fn(Status)>>>,
+    on_status: RefCell<Option<StatusCallback>>,
 }
 
 impl Tts {

@@ -113,11 +113,10 @@ fn worker(uri: String, password: Option<String>, shared: Arc<Shared>, tx: async_
         };
         let out = render(&doc, job);
         shared.q.lock().unwrap().in_flight.remove(&job.page);
-        if let Some(out) = out {
-            if tx.send_blocking(out).is_err() {
+        if let Some(out) = out
+            && tx.send_blocking(out).is_err() {
                 return;
             }
-        }
     }
 }
 

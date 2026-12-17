@@ -38,6 +38,9 @@ pub fn edge_tts_bin() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+/// Audio cache budget.
+const CACHE_LIMIT: u64 = 300 << 20;
+
 pub fn cache_dir() -> PathBuf {
     glib::user_cache_dir().join("pdfv").join("tts")
 }
@@ -159,34 +162,16 @@ pub fn map_cues(ch: &Chunk, cues: &[(i64, i64, String)]) -> Vec<Cue> {
 /// Keep the TTS cache bounded (called at startup, off the UI thread).
 pub fn prune_cache() {
     std::thread::spawn(|| {
-        let Ok(rd) = std::fs::read_dir(cache_dir()) else { return };
-        let rd: Vec<_> = rd
-            .flatten()
-            .filter(|e| {
-                // Leftovers from older versions.
-                let stale = e.path().extension().is_some_and(|x| x == "trim" || x == "part");
-                if stale {
+        let dir = cache_dir();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            // Leftovers from older versions / interrupted downloads.
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "trim" || x == "part") {
                     let _ = std::fs::remove_file(e.path());
                 }
-                !stale
-            })
-            .collect();
-        let mut files: Vec<_> = rd
-            .into_iter()
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                Some((m.modified().ok()?, m.len(), e.path()))
-            })
-            .collect();
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
-        files.sort();
-        for (_, len, p) in files {
-            if total < 300 << 20 {
-                break;
             }
-            let _ = std::fs::remove_file(p);
-            total -= len;
         }
+        crate::cache::prune_lru(&dir, CACHE_LIMIT, None);
     });
 }
 
