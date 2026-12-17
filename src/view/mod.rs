@@ -961,14 +961,6 @@ impl PdfView {
 
     // ---------------------------------------------------------------- overlays
 
-    pub fn set_dark(&self, dark: bool) {
-        let (b, c) = {
-            let st = self.st();
-            (st.brightness, st.contrast)
-        };
-        self.set_visual_theme(if dark { EffectiveTheme::Dark } else { EffectiveTheme::Light }, b, c);
-    }
-
     pub fn set_visual_theme(&self, theme: EffectiveTheme, brightness: f64, contrast: f64) {
         {
             let mut st = self.st_mut();

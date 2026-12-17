@@ -137,10 +137,11 @@ pub fn start_crop_scan(
                 }
                 // Flush the first few pages right away, then in chunks of 16.
                 let flush_now = idx == 3 || batch.len() >= 16;
-                if flush_now && !batch.is_empty() {
-                    if tx.send_blocking(std::mem::take(&mut batch)).is_err() {
-                        return;
-                    }
+                if flush_now
+                    && !batch.is_empty()
+                    && tx.send_blocking(std::mem::take(&mut batch)).is_err()
+                {
+                    return;
                 }
             }
             if !batch.is_empty() {
