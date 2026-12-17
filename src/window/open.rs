@@ -214,7 +214,11 @@ impl Window {
             (Some(t), true) => t.clone(),
             _ => name,
         };
-        store::update_doc(&key, |d| d.last_opened = store::now());
+        store::update_doc(&key, |d| {
+            d.last_opened = store::now();
+            d.name = name.clone();
+        });
+        self.refresh_recent();
         self.set_tab_title(tab_id, &name, doc_title.as_deref());
         if is_active {
             self.page_total.set_text(&format!("/ {}", doc.n_pages()));

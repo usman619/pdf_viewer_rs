@@ -58,6 +58,7 @@ pub struct DocState {
     pub bookmarks: Vec<Bookmark>,
     pub highlights: Vec<Highlight>,
     pub last_opened: u64,
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -131,6 +132,16 @@ pub fn update_doc(key: &str, f: impl FnOnce(&mut DocState)) {
 
 pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     with(|s| f(&mut s.settings));
+    save_soon();
+}
+
+/// Clear the recent-files list without losing bookmarks, highlights, or zoom.
+pub fn clear_recent() {
+    with(|s| {
+        for d in s.docs.values_mut() {
+            d.last_opened = 0;
+        }
+    });
     save_soon();
 }
 

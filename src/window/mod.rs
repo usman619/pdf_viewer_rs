@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod open;
+mod recent;
 mod search;
 mod sidebar;
 mod tabs;
@@ -39,6 +40,7 @@ struct WinSt {
     dark: bool,
     suppress_search: bool,
     tts_tab: Option<u64>,
+    recent_uris: Vec<String>,
     toast_timer: Option<glib::SourceId>,
 }
 
@@ -88,6 +90,9 @@ pub struct Window {
     loading_label: gtk::Label,
     loading_bar: gtk::ProgressBar,
     empty: gtk::Box,
+    recent_box: gtk::Box,
+    recent_list: gtk::ListBox,
+    recent_menu: gio::Menu,
     toast: gtk::Revealer,
     toast_label: gtk::Label,
     tts_btn: gtk::ToggleButton,
@@ -173,6 +178,8 @@ impl Window {
         let menu = gio::Menu::new();
         let m0 = gio::Menu::new();
         m0.append(Some("New Tab"), Some("win.new-tab"));
+        let recent_menu = gio::Menu::new();
+        m0.append_submenu(Some("Recent Documents"), &recent_menu);
         menu.append_section(None, &m0);
         let m1 = gio::Menu::new();
         m1.append(Some("Dark Mode"), Some("win.dark"));
@@ -288,6 +295,8 @@ impl Window {
         let open2 = gtk::Button::builder().label("Open…").halign(gtk::Align::Center).css_classes(["suggested-action", "pill"]).build();
         open2.set_action_name(Some("win.open"));
         empty.append(&open2);
+        let (recent_box, recent_list) = recent::build_recent_widget();
+        empty.append(&recent_box);
         overlay.add_overlay(&empty);
 
         let loading = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).halign(gtk::Align::Center).valign(gtk::Align::Center).css_classes(["osd", "loading-card"]).visible(false).width_request(320).build();
@@ -403,6 +412,9 @@ impl Window {
             loading_label,
             loading_bar,
             empty,
+            recent_box,
+            recent_list,
+            recent_menu,
             toast,
             toast_label,
             tts_btn,
@@ -416,6 +428,7 @@ impl Window {
         this.setup_actions(app);
         this.connect_signals(&voice_dd, &rate_spin);
         this.new_tab();
+        this.refresh_recent();
         this.apply_dark(settings.dark);
         this.update_doc_actions();
         // The GTK window owns its controller; released again on close.
@@ -511,6 +524,21 @@ impl Window {
     fn setup_actions(self: &Rc<Self>, app: &gtk::Application) {
         let s = store::settings();
         self.action("open", |t| t.open_dialog());
+        {
+            let a = gio::SimpleAction::new("open-recent", Some(glib::VariantTy::STRING));
+            let w = self.weak();
+            a.connect_activate(move |_, param| {
+                if let (Some(t), Some(uri)) = (w.upgrade(), param.and_then(|v| v.get::<String>())) {
+                    t.open(gio::File::for_uri(&uri));
+                }
+            });
+            self.win.add_action(&a);
+        }
+        self.action("clear-recent", |t| {
+            store::clear_recent();
+            t.refresh_recent();
+            t.toast("Cleared recent documents");
+        });
         self.action("new-tab", |t| {
             t.new_tab();
         });
@@ -743,6 +771,16 @@ impl Window {
                 t.active_view().grab_focus();
             } else if !t.search_entry.text().is_empty() {
                 t.start_search();
+            }
+        });
+
+        // Recent documents click.
+        let w = self.weak();
+        self.recent_list.connect_row_activated(move |_, row| {
+            let Some(t) = w.upgrade() else { return };
+            let uri = t.st.borrow().recent_uris.get(row.index() as usize).cloned();
+            if let Some(uri) = uri {
+                t.open(gio::File::for_uri(&uri));
             }
         });
 
