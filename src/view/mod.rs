@@ -29,6 +29,11 @@ fn debug() -> bool {
     *D.get_or_init(|| std::env::var_os("PDFV_DEBUG").is_some())
 }
 
+fn dbg_t() -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
 /// Debug helper: logs sections slower than 4 ms when PDFV_DEBUG is set.
 struct Timer(&'static str, std::time::Instant);
 impl Timer {
@@ -98,6 +103,8 @@ pub struct State {
     pointer_in: bool,
     pinch_at: i64,
     pinch_dir: i8,
+    native_pinch: bool,
+    native_pinch_end: i64,
     /// Recent touchpad scrolling (undone when it turns out to be a pinch).
     scroll_history: history::ScrollHistory,
     zoom0: f64,
@@ -141,6 +148,8 @@ impl Default for State {
             pointer_in: false,
             pinch_at: 0,
             pinch_dir: 0,
+            native_pinch: false,
+            native_pinch_end: 0,
             scroll_history: Default::default(),
             zoom0: 1.0,
             wheel_unit: true,
@@ -477,6 +486,12 @@ impl PdfView {
             self.set_scroll(0.0, y);
         } else if let Some(a) = anchor
             && (old_alloc.0 != w || (old_zoom - zoom).abs() > 1e-9) {
+                if debug() {
+                    eprintln!(
+                        "[pdfv {:7.3}] allocate {old_alloc:?} -> ({w},{h}) zoom {old_zoom:.3} -> {zoom:.3} anchor page {} ({:.0},{:.0})",
+                        dbg_t(), a.0, a.1, a.2
+                    );
+                }
                 self.apply_anchor(a, w as f64 / 2.0, 0.0);
             }
         let mut c = self.first_child();

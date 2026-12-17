@@ -46,8 +46,25 @@ impl PdfView {
             let wheel = c.unit() == gdk::ScrollUnit::Wheel;
             let discrete = wheel && dx.fract() == 0.0 && dy.fract() == 0.0;
             v.st_mut().wheel_unit = wheel;
-            // Two-finger motion during a pinch also arrives as scroll events.
-            if !wheel && v.pinching() {
+            if debug() {
+                let (sx, sy) = v.scroll_pos();
+                eprintln!(
+                    "[pdfv {:7.3}] scroll dx {dx:.3} dy {dy:.3} unit {} discrete {discrete} ctrl {} pinching {} pos ({sx:.0},{sy:.0})",
+                    dbg_t(),
+                    if wheel { "wheel" } else { "surface" },
+                    mods.contains(gdk::ModifierType::CONTROL_MASK),
+                    v.pinching()
+                );
+            }
+            // Drop synthetic Ctrl+wheel events that X11/touchegg emits during a
+            // native GestureZoom, and stray scroll events during any pinch.
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) && v.native_pinch_recent() {
+                if debug() {
+                    eprintln!("[pdfv {:7.3}] scroll: dropped synthetic ctrl+scroll during native pinch", dbg_t());
+                }
+                return glib::Propagation::Stop;
+            }
+            if v.native_pinch_active() || (!discrete && v.pinching()) {
                 return glib::Propagation::Stop;
             }
             // Drop absurd spikes some X11 drivers emit after device switches.
@@ -80,6 +97,15 @@ impl PdfView {
         let w = self.downgrade();
         sc.connect_decelerate(move |_, vx, vy| {
             let Some(v) = w.upgrade() else { return };
+            if v.native_pinch_recent() || v.pinching() {
+                if debug() {
+                    eprintln!("[pdfv {:7.3}] decelerate ({vx:.1},{vy:.1}): ignored during pinch", dbg_t());
+                }
+                return;
+            }
+            if debug() {
+                eprintln!("[pdfv {:7.3}] decelerate ({vx:.1},{vy:.1})", dbg_t());
+            }
             let k = if v.st().wheel_unit { v.wheel_step() / 1.3 } else { 1.0 };
             v.start_momentum(vx * k, vy * k);
         });
@@ -88,18 +114,45 @@ impl PdfView {
         // Pinch zoom (follows the fingers directly).
         let gz = gtk::GestureZoom::new();
         let w = self.downgrade();
-        gz.connect_begin(move |_, _| {
+        gz.connect_begin(move |g, _| {
             if let Some(v) = w.upgrade() {
+                if debug() {
+                    eprintln!("[pdfv {:7.3}] gesture_zoom begin center {:?}", dbg_t(), g.bounding_box_center());
+                }
                 v.cancel_anim();
-                v.st_mut().zoom_target = None;
                 let z = v.zoom();
-                v.st_mut().zoom0 = z;
+                let mut st = v.st_mut();
+                st.native_pinch = true;
+                st.zoom_target = None;
+                st.zoom0 = z;
+            }
+        });
+        let w = self.downgrade();
+        gz.connect_end(move |_, _| {
+            if let Some(v) = w.upgrade() {
+                if debug() {
+                    eprintln!("[pdfv {:7.3}] gesture_zoom end", dbg_t());
+                }
+                let mut st = v.st_mut();
+                st.native_pinch = false;
+                st.native_pinch_end = glib::monotonic_time();
+            }
+        });
+        let w = self.downgrade();
+        gz.connect_cancel(move |_, _| {
+            if let Some(v) = w.upgrade() {
+                let mut st = v.st_mut();
+                st.native_pinch = false;
+                st.native_pinch_end = glib::monotonic_time();
             }
         });
         let w = self.downgrade();
         gz.connect_scale_changed(move |g, s| {
             if let Some(v) = w.upgrade() {
                 let z0 = v.st().zoom0;
+                if debug() {
+                    eprintln!("[pdfv {:7.3}] gesture_zoom scale {s:.3} center {:?}", dbg_t(), g.bounding_box_center());
+                }
                 v.set_zoom(z0 * s, g.bounding_box_center());
             }
         });

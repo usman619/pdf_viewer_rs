@@ -220,6 +220,17 @@ impl Window {
         // ---------------- canvas + overlays
         let view = PdfView::default();
         let sw = gtk::ScrolledWindow::builder().child(&view).hexpand(true).vexpand(true).kinetic_scrolling(false).build();
+        // GTK4's `kinetic-scrolling` property only disables touchscreen
+        // deceleration, not touchpad kinetic scrolling. Disable ScrolledWindow's
+        // own scroll controllers so GTK never runs a hidden kinetic animation
+        // that overwrites our scroll offset during zoom; `PdfView` owns all
+        // scroll input and momentum.
+        for c in sw.observe_controllers().into_iter().flatten() {
+            if let Ok(sc) = c.downcast::<gtk::EventControllerScroll>() {
+                sc.set_propagation_phase(gtk::PropagationPhase::None);
+                sc.set_flags(gtk::EventControllerScrollFlags::NONE);
+            }
+        }
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&sw));
 

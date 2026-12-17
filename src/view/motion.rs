@@ -59,7 +59,7 @@ impl PdfView {
         };
         if dx != 0.0 || dy != 0.0 {
             if debug() {
-                eprintln!("[pdfv] pinch: undoing preceding scroll ({dx:.0},{dy:.0})");
+                eprintln!("[pdfv {:7.3}] pinch: undoing preceding scroll ({dx:.0},{dy:.0})", dbg_t());
             }
             let (x, y) = self.scroll_pos();
             self.set_scroll(x - dx, y - dy);
@@ -232,6 +232,9 @@ impl PdfView {
     /// pointer, the target may only run a little ahead of what is on screen,
     /// and an immediate reversal is treated as jitter and ignored.
     pub fn zoom_fine(&self, zoom_in: bool) {
+        if self.native_pinch_recent() {
+            return;
+        }
         let now = glib::monotonic_time();
         let dir: i8 = if zoom_in { 1 } else { -1 };
         if !self.pinching() {
@@ -241,7 +244,7 @@ impl PdfView {
             let mut st = self.st_mut();
             if st.pinch_dir != 0 && st.pinch_dir != dir && now - st.pinch_at < 90_000 {
                 if debug() {
-                    eprintln!("[pdfv] pinch: ignored jitter reversal");
+                    eprintln!("[pdfv {:7.3}] pinch: ignored jitter reversal", dbg_t());
                 }
                 return;
             }
@@ -252,20 +255,36 @@ impl PdfView {
         let cur = self.st().zoom_target.map(|t| t.0).unwrap_or(actual);
         let f = if zoom_in { 1.05 } else { 1.0 / 1.05 };
         let next = (cur * f).clamp(actual / 1.1, actual * 1.1);
-        if debug() {
-            eprintln!("[pdfv] pinch {} actual {:.3} target {:.3} -> {:.3}", if zoom_in { "+" } else { "-" }, actual, cur, next);
-        }
         let anchor = {
             let st = self.st();
             st.pointer_in.then_some(st.pointer)
         };
+        if debug() {
+            let (sx, sy) = self.scroll_pos();
+            eprintln!(
+                "[pdfv {:7.3}] pinch {} actual {:.3} target {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})",
+                dbg_t(), if zoom_in { "+" } else { "-" }, actual, cur, next, anchor
+            );
+        }
         self.zoom_to(next, anchor, false);
     }
 
-    /// True while a pinch is in progress or has only just ended.
+    /// True while a keyboard/touchegg pinch is in progress or has only just ended.
     pub(super) fn pinching(&self) -> bool {
         let at = self.st().pinch_at;
         at != 0 && glib::monotonic_time() - at < 400_000
+    }
+
+    /// True while a native `GestureZoom` pinch is active.
+    pub(super) fn native_pinch_active(&self) -> bool {
+        self.st().native_pinch
+    }
+
+    /// True while a native `GestureZoom` pinch is active or ended very recently
+    /// (used to filter synthetic `Ctrl+wheel` and trailing `decelerate` events).
+    pub(super) fn native_pinch_recent(&self) -> bool {
+        let st = self.st();
+        st.native_pinch || (st.native_pinch_end != 0 && glib::monotonic_time() - st.native_pinch_end < 150_000)
     }
 
     pub fn set_fit_width(&self) {
@@ -299,6 +318,13 @@ impl PdfView {
             let st = self.st();
             st.pointer_in.then_some(st.pointer)
         };
+        if debug() {
+            let (sx, sy) = self.scroll_pos();
+            eprintln!(
+                "[pdfv {:7.3}] zoom_step {} {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})",
+                dbg_t(), if zoom_in { "+" } else { "-" }, cur, next, anchor
+            );
+        }
         self.zoom_to(next, anchor, false);
     }
 
@@ -328,8 +354,8 @@ impl PdfView {
         self.apply_anchor(a, ax, ay);
         if debug() {
             eprintln!(
-                "[pdfv] zoom {:.3} anchor page {} ({:.0},{:.0}) at ({:.0},{:.0}) scroll {:.0},{:.0} -> {:?}",
-                z, a.0, a.1, a.2, ax, ay, sx, sy, (before, self.scroll_pos())
+                "[pdfv {:7.3}] zoom {:.3} anchor page {} ({:.0},{:.0}) at ({:.0},{:.0}) scroll {:.0},{:.0} -> {:?}",
+                dbg_t(), z, a.0, a.1, a.2, ax, ay, sx, sy, (before, self.scroll_pos())
             );
         }
         self.queue_draw();
