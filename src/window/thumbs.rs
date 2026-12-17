@@ -240,6 +240,13 @@ impl ThumbStrip {
 
     pub fn load(self: &Rc<Self>, uri: &str, password: Option<String>, doc: &poppler::Document, rotation: u16) {
         self.shutdown();
+        {
+            let mut st = self.st.borrow_mut();
+            st.uri = None;
+            st.password = None;
+            st.items.clear();
+            st.current_page = -1;
+        }
         self.list.remove_all();
         let n = doc.n_pages();
         let mut items = Vec::with_capacity(n as usize);
@@ -310,20 +317,26 @@ impl ThumbStrip {
 
     pub fn set_rotation(self: &Rc<Self>, rotation: u16) {
         let rot = rotation % 360;
-        {
+        let updates: Vec<(gtk::Picture, i32)> = {
             let mut st = self.st.borrow_mut();
             if st.rotation == rot {
                 return;
             }
             st.rotation = rot;
             st.cached_lru.clear();
-            for it in &mut st.items {
-                it.has_texture = false;
-                it.pic.set_paintable(Option::<&gdk::Texture>::None);
-                let eff_aspect = if rot == 90 || rot == 270 { 1.0 / it.aspect } else { it.aspect };
-                let h = ((THUMB_W as f64) * eff_aspect).round().clamp(48.0, 260.0) as i32;
-                it.pic.set_size_request(THUMB_W, h);
-            }
+            st.items
+                .iter_mut()
+                .map(|it| {
+                    it.has_texture = false;
+                    let eff_aspect = if rot == 90 || rot == 270 { 1.0 / it.aspect } else { it.aspect };
+                    let h = ((THUMB_W as f64) * eff_aspect).round().clamp(48.0, 260.0) as i32;
+                    (it.pic.clone(), h)
+                })
+                .collect()
+        };
+        for (pic, h) in updates {
+            pic.set_paintable(Option::<&gdk::Texture>::None);
+            pic.set_size_request(THUMB_W, h);
         }
         if self.st.borrow().active {
             self.schedule_visible();
@@ -331,22 +344,21 @@ impl ThumbStrip {
     }
 
     pub fn set_current_page(&self, page: i32) {
-        let (prev, active, row_opt) = {
+        let (prev_row, active, next_row) = {
             let mut st = self.st.borrow_mut();
             if st.current_page == page {
                 return;
             }
             let prev = st.current_page;
             st.current_page = page;
-            let r = st.items.get(page as usize).map(|it| it.row.clone());
-            (prev, st.active, r)
+            let prev_row = usize::try_from(prev).ok().and_then(|i| st.items.get(i)).map(|it| it.row.clone());
+            let next_row = usize::try_from(page).ok().and_then(|i| st.items.get(i)).map(|it| it.row.clone());
+            (prev_row, st.active, next_row)
         };
-        if prev >= 0
-            && let Some(it) = self.st.borrow().items.get(prev as usize)
-        {
-            it.row.remove_css_class("thumb-current");
+        if let Some(row) = prev_row {
+            row.remove_css_class("thumb-current");
         }
-        if let Some(row) = row_opt {
+        if let Some(row) = next_row {
             row.add_css_class("thumb-current");
             self.list.select_row(Some(&row));
             if active {
@@ -356,9 +368,13 @@ impl ThumbStrip {
     }
 
     fn scroll_row_into_view(&self, page: i32) {
-        let st = self.st.borrow();
-        let Some(it) = st.items.get(page as usize) else { return };
-        let Some(bounds) = it.row.compute_bounds(&self.list) else { return };
+        let bounds = {
+            let st = self.st.borrow();
+            let Ok(idx) = usize::try_from(page) else { return };
+            let Some(it) = st.items.get(idx) else { return };
+            let Some(bounds) = it.row.compute_bounds(&self.list) else { return };
+            bounds
+        };
         let adj = self.widget.vadjustment();
         let top = bounds.y() as f64;
         let bot = top + bounds.height() as f64;
@@ -376,12 +392,14 @@ impl ThumbStrip {
 
     pub fn clear(&self) {
         self.shutdown();
+        {
+            let mut st = self.st.borrow_mut();
+            st.uri = None;
+            st.password = None;
+            st.items.clear();
+            st.current_page = -1;
+        }
         self.list.remove_all();
-        let mut st = self.st.borrow_mut();
-        st.uri = None;
-        st.password = None;
-        st.items.clear();
-        st.current_page = 0;
     }
 
     pub fn shutdown(&self) {
@@ -479,11 +497,6 @@ impl ThumbStrip {
     }
 
     fn on_rendered(&self, r: RenderedThumb) {
-        let mut st = self.st.borrow_mut();
-        if r.rotation != st.rotation {
-            return;
-        }
-        let Some(it) = st.items.get_mut(r.page as usize) else { return };
         let bytes = glib::Bytes::from_owned(r.data);
         let tex = gdk::MemoryTexture::new(
             r.width,
@@ -492,22 +505,37 @@ impl ThumbStrip {
             &bytes,
             r.stride,
         );
-        it.pic.set_paintable(Some(&tex));
-        it.has_texture = true;
-
-        if let Some(pos) = st.cached_lru.iter().position(|&p| p == r.page) {
-            st.cached_lru.remove(pos);
-        }
-        st.cached_lru.push_back(r.page);
-
-        // Evict oldest textures beyond MAX_CACHED to keep memory bounded.
-        while st.cached_lru.len() > MAX_CACHED {
-            if let Some(old) = st.cached_lru.pop_front()
-                && let Some(old_it) = st.items.get_mut(old as usize)
-            {
-                old_it.pic.set_paintable(Option::<&gdk::Texture>::None);
-                old_it.has_texture = false;
+        let (target_pic, evicted) = {
+            let mut st = self.st.borrow_mut();
+            if r.rotation != st.rotation {
+                return;
             }
+            let Ok(idx) = usize::try_from(r.page) else { return };
+            let Some(it) = st.items.get_mut(idx) else { return };
+            it.has_texture = true;
+            let target_pic = it.pic.clone();
+
+            if let Some(pos) = st.cached_lru.iter().position(|&p| p == r.page) {
+                st.cached_lru.remove(pos);
+            }
+            st.cached_lru.push_back(r.page);
+
+            // Evict oldest textures beyond MAX_CACHED to keep memory bounded.
+            let mut evicted = Vec::new();
+            while st.cached_lru.len() > MAX_CACHED {
+                if let Some(old) = st.cached_lru.pop_front()
+                    && let Ok(old_idx) = usize::try_from(old)
+                    && let Some(old_it) = st.items.get_mut(old_idx)
+                {
+                    old_it.has_texture = false;
+                    evicted.push(old_it.pic.clone());
+                }
+            }
+            (target_pic, evicted)
+        };
+        target_pic.set_paintable(Some(&tex));
+        for pic in evicted {
+            pic.set_paintable(Option::<&gdk::Texture>::None);
         }
     }
 }

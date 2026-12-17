@@ -15,6 +15,17 @@ impl PdfView {
         let (first, last) = st.visible_range(sy, st.alloc.1 as f64);
         let grect = |x: f64, y: f64, w: f64, h: f64| graphene::Rect::new(x as f32, y as f32, w as f32, h as f32);
 
+        // Draw page drop shadows outside the color matrix so brightness/contrast
+        // and sepia offsets never wash them out.
+        if st.theme != EffectiveTheme::Dark {
+            let shadow = gdk::RGBA::new(0.0, 0.0, 0.0, 0.18);
+            for i in first..=last {
+                let (x, y, w, h) = st.page_rect(i);
+                let r = grect(x - sx, y - sy, w, h);
+                sn.append_outset_shadow(&gsk::RoundedRect::from_rect(r, 0.0), &shadow, 0.0, 1.0, 1.0, 3.0);
+            }
+        }
+
         let cm = color::color_matrix(st.theme, st.brightness, st.contrast);
         if let Some((m, off)) = cm {
             sn.push_color_matrix(
@@ -26,16 +37,6 @@ impl PdfView {
         for i in first..=last {
             let (x, y, w, h) = st.page_rect(i);
             let r = grect(x - sx, y - sy, w, h);
-            if st.theme != EffectiveTheme::Dark {
-                sn.append_outset_shadow(
-                    &gsk::RoundedRect::from_rect(r, 0.0),
-                    &gdk::RGBA::new(0.0, 0.0, 0.0, 0.18),
-                    0.0,
-                    1.0,
-                    1.0,
-                    3.0,
-                );
-            }
             sn.append_color(&gdk::RGBA::WHITE, &r);
             if let Some((_, tex)) = st.cache.get(&i) {
                 if rot == 0 && !st.crop_margins {

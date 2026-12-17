@@ -272,6 +272,29 @@ impl State {
         let (rx, ry) = self.display_to_pdf(i, dx, dy);
         (i, rx, ry)
     }
+
+    pub(super) fn step_page_from(&self, cur_page: i32, delta: i32) -> i32 {
+        let n = self.n();
+        if n == 0 {
+            return 0;
+        }
+        match self.layout_mode {
+            LayoutMode::SinglePage => (self.single_page + delta).clamp(0, n - 1),
+            LayoutMode::TwoPage => {
+                if self.rows.is_empty() {
+                    return 0;
+                }
+                let cur_row = self
+                    .rows
+                    .iter()
+                    .position(|r| r.first <= cur_page && cur_page <= r.last)
+                    .unwrap_or(0) as isize;
+                let next_row = (cur_row + delta as isize).clamp(0, self.rows.len() as isize - 1) as usize;
+                self.rows[next_row].first
+            }
+            LayoutMode::Continuous => (cur_page + delta).clamp(0, n - 1),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -434,5 +457,39 @@ mod tests {
             assert_eq!(p, 0);
             assert!((gx - px).abs() < 1e-9 && (gy - py).abs() < 1e-9, "rot={rot}");
         }
+    }
+
+    #[test]
+    fn step_page_from_respects_layout_modes() {
+        let mut st = State { sizes: vec![(600.0, 800.0); 5], ..State::default() };
+        st.relayout(1000.0);
+        assert_eq!(st.step_page_from(0, -1), 0);
+        assert_eq!(st.step_page_from(2, 1), 3);
+        assert_eq!(st.step_page_from(4, 1), 4);
+
+        st.layout_mode = LayoutMode::SinglePage;
+        st.single_page = 2;
+        st.relayout(1000.0);
+        assert_eq!(st.step_page_from(0, 1), 3);
+        assert_eq!(st.step_page_from(0, -1), 1);
+
+        st.layout_mode = LayoutMode::TwoPage;
+        st.cover_page = true;
+        st.relayout(1500.0);
+        // Rows: [0], [1,2], [3,4]
+        assert_eq!(st.step_page_from(0, 1), 1);
+        assert_eq!(st.step_page_from(1, 1), 3);
+        assert_eq!(st.step_page_from(2, 1), 3);
+        assert_eq!(st.step_page_from(4, -1), 1);
+        assert_eq!(st.step_page_from(1, -1), 0);
+
+        st.cover_page = false;
+        st.relayout(1500.0);
+        // Rows: [0,1], [2,3], [4]
+        assert_eq!(st.step_page_from(0, 1), 2);
+        assert_eq!(st.step_page_from(1, 1), 2);
+        assert_eq!(st.step_page_from(2, 1), 4);
+        assert_eq!(st.step_page_from(4, -1), 2);
+        assert_eq!(st.step_page_from(3, -1), 0);
     }
 }

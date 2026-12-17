@@ -40,6 +40,20 @@ pub(super) fn display_name_for(uri: &str, stored_name: &str) -> String {
     glib::Uri::unescape_string(tail, None).map(|s| s.to_string()).unwrap_or_else(|| tail.to_string())
 }
 
+pub(super) fn format_recent_menu_label(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let truncated = if chars.len() <= max_chars || max_chars < 5 {
+        name.to_string()
+    } else {
+        let keep_end = ((max_chars - 1) / 3).max(4);
+        let keep_start = max_chars - 1 - keep_end;
+        let head: String = chars[..keep_start].iter().collect();
+        let tail: String = chars[chars.len() - keep_end..].iter().collect();
+        format!("{head}…{tail}")
+    };
+    truncated.replace('_', "__")
+}
+
 pub(super) fn subtitle_for(uri: &str) -> String {
     if let Some(p) = local_path_for_uri(uri) {
         let dir = p.parent().unwrap_or(&p);
@@ -147,7 +161,8 @@ impl Window {
         } else {
             let files_sec = gio::Menu::new();
             for e in &entries {
-                let item = gio::MenuItem::new(Some(&e.name), None);
+                let lbl = format_recent_menu_label(&e.name, 34);
+                let item = gio::MenuItem::new(Some(&lbl), None);
                 item.set_action_and_target_value(Some("win.open-recent"), Some(&e.uri.to_variant()));
                 files_sec.append_item(&item);
             }
@@ -205,5 +220,20 @@ mod tests {
     fn display_name_falls_back_to_uri_basename() {
         assert_eq!(display_name_for("file:///home/u/My%20Book.pdf", ""), "My Book.pdf");
         assert_eq!(display_name_for("file:///home/u/a.pdf", "Custom Title"), "Custom Title");
+    }
+
+    #[test]
+    fn format_recent_menu_label_truncates_and_escapes() {
+        assert_eq!(format_recent_menu_label("short.pdf", 34), "short.pdf");
+        assert_eq!(format_recent_menu_label("my_file_name.pdf", 34), "my__file__name.pdf");
+        let long = "Very Long Academic Paper About Autonomous Agents (2026).pdf";
+        let got = format_recent_menu_label(long, 34);
+        assert_eq!(got.chars().count(), 34);
+        assert!(got.contains('…'));
+        assert!(got.ends_with(".pdf"));
+        let unicode = "αβγδεζηθικλμνξοπρστυφχψω_document_title.pdf";
+        let u_got = format_recent_menu_label(unicode, 20);
+        assert!(u_got.contains('…'));
+        assert!(u_got.contains("__") || u_got.ends_with(".pdf"));
     }
 }

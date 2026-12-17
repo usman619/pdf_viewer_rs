@@ -15,7 +15,11 @@ use gtk::{gio, glib};
 const APP_ID: &str = "io.github.pdfv.Viewer";
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::HANDLES_OPEN).build();
+    let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
+    if std::env::var_os("PDFV_NON_UNIQUE").is_some() {
+        flags |= gio::ApplicationFlags::NON_UNIQUE;
+    }
+    let app = gtk::Application::builder().application_id(APP_ID).flags(flags).build();
     app.connect_startup(|_| {
         gtk::Window::set_default_icon_name("pdfv");
         window::load_css();

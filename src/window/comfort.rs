@@ -15,11 +15,11 @@ impl ComfortPopover {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(10)
-            .margin_top(12)
-            .margin_bottom(12)
-            .margin_start(12)
-            .margin_end(12)
-            .width_request(250)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(14)
+            .margin_end(14)
+            .width_request(296)
             .build();
 
         let heading = |text: &str| {
@@ -95,25 +95,50 @@ impl ComfortPopover {
         }
         root.append(&theme_box);
 
-        let b_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
-        b_row.append(&gtk::Label::builder().label("Brightness").xalign(0.0).width_chars(10).build());
-        let brightness = gtk::Scale::with_range(gtk::Orientation::Horizontal, -0.30, 0.30, 0.02);
-        brightness.set_value(init_brightness.clamp(-0.30, 0.30));
+        let fmt_brightness = |v: f64| {
+            let p = (v * 100.0).round() as i32;
+            if p > 0 { format!("+{p}%") } else { format!("{p}%") }
+        };
+        let b_init = init_brightness.clamp(-0.30, 0.30);
+        let b_hdr = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
+        b_hdr.append(&gtk::Label::builder().label("Brightness").xalign(0.0).hexpand(true).build());
+        let b_val = gtk::Label::builder()
+            .label(fmt_brightness(b_init))
+            .xalign(1.0)
+            .css_classes(["dim-label", "numeric"])
+            .build();
+        b_hdr.append(&b_val);
+        root.append(&b_hdr);
+        let brightness = gtk::Scale::with_range(gtk::Orientation::Horizontal, -0.30, 0.30, 0.01);
+        brightness.set_increments(0.01, 0.05);
+        brightness.set_round_digits(2);
+        brightness.set_value(b_init);
         brightness.set_hexpand(true);
         brightness.set_draw_value(false);
         brightness.add_mark(0.0, gtk::PositionType::Bottom, None);
-        b_row.append(&brightness);
-        root.append(&b_row);
+        brightness.connect_value_changed(move |sc| b_val.set_text(&fmt_brightness(sc.value())));
+        root.append(&brightness);
 
-        let c_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
-        c_row.append(&gtk::Label::builder().label("Contrast").xalign(0.0).width_chars(10).build());
-        let contrast = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.50, 1.50, 0.05);
-        contrast.set_value(init_contrast.clamp(0.50, 1.50));
+        let fmt_contrast = |v: f64| format!("{:.0}%", (v * 100.0).round());
+        let c_init = init_contrast.clamp(0.50, 1.50);
+        let c_hdr = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
+        c_hdr.append(&gtk::Label::builder().label("Contrast").xalign(0.0).hexpand(true).build());
+        let c_val = gtk::Label::builder()
+            .label(fmt_contrast(c_init))
+            .xalign(1.0)
+            .css_classes(["dim-label", "numeric"])
+            .build();
+        c_hdr.append(&c_val);
+        root.append(&c_hdr);
+        let contrast = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.50, 1.50, 0.02);
+        contrast.set_increments(0.02, 0.10);
+        contrast.set_round_digits(2);
+        contrast.set_value(c_init);
         contrast.set_hexpand(true);
         contrast.set_draw_value(false);
         contrast.add_mark(1.0, gtk::PositionType::Bottom, None);
-        c_row.append(&contrast);
-        root.append(&c_row);
+        contrast.connect_value_changed(move |sc| c_val.set_text(&fmt_contrast(sc.value())));
+        root.append(&contrast);
 
         let reset_btn = gtk::Button::builder()
             .label("Reset Brightness & Contrast")
@@ -123,6 +148,7 @@ impl ComfortPopover {
         root.append(&reset_btn);
 
         let popover = gtk::Popover::builder().child(&root).build();
+        popover.add_css_class("comfort-popover");
         Self { popover, brightness, contrast, reset_btn }
     }
 }

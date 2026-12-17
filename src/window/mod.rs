@@ -138,6 +138,8 @@ pdfview.sepia { background-color: #d8ccb8; }
 .tab-item:hover { background-color: alpha(currentColor, 0.06); }
 .tab-item.active-tab { background-color: alpha(currentColor, 0.12); border-color: alpha(currentColor, 0.15); font-weight: 600; }
 .tab-close { min-width: 18px; min-height: 18px; padding: 0; }
+.comfort-popover .linked togglebutton { padding: 4px 8px; min-width: 0; }
+popover.menu > contents { min-width: 345px; }
 "#;
 
 pub fn load_css() {
@@ -186,6 +188,10 @@ impl Window {
         prev_btn.set_action_name(Some("win.prev-page"));
         let next_btn = icon_btn("go-down-symbolic", "Next page");
         next_btn.set_action_name(Some("win.next-page"));
+        let page_nav_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        page_nav_box.add_css_class("linked");
+        page_nav_box.append(&prev_btn);
+        page_nav_box.append(&next_btn);
         let page_entry = gtk::Entry::builder().width_chars(4).max_width_chars(5).xalign(1.0).input_purpose(gtk::InputPurpose::Digits).css_classes(["page-entry"]).build();
         let page_total = gtk::Label::new(Some("/ 0"));
         let page_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -194,8 +200,7 @@ impl Window {
         header.pack_start(&open_btn);
         header.pack_start(&sidebar_btn);
         header.pack_start(&hist_box);
-        header.pack_start(&prev_btn);
-        header.pack_start(&next_btn);
+        header.pack_start(&page_nav_box);
         header.pack_start(&page_box);
 
         let title = gtk::Label::builder().label("PDF Viewer").ellipsize(gtk::pango::EllipsizeMode::Middle).css_classes(["title"]).build();
@@ -612,24 +617,24 @@ impl Window {
         }
     }
 
-    fn apply_theme(&self) {
+    fn apply_canvas_visuals(&self) {
         let s = store::settings();
-        let choice = s.theme_choice();
         let eff = self.effective_theme();
-        if let Some(gs) = gtk::Settings::default() {
-            if choice == Theme::Auto {
-                gs.reset_property("gtk-application-prefer-dark-theme");
-                if eff == EffectiveTheme::Dark {
-                    gs.set_gtk_application_prefer_dark_theme(true);
-                }
-            } else {
-                gs.set_gtk_application_prefer_dark_theme(eff == EffectiveTheme::Dark);
-            }
-        }
         let views: Vec<PdfView> = self.st.borrow().tabs.iter().map(|t| t.view.clone()).collect();
         for v in views {
             v.set_visual_theme(eff, s.brightness, s.contrast);
         }
+    }
+
+    fn apply_theme(&self) {
+        let eff = self.effective_theme();
+        let want_dark = eff == EffectiveTheme::Dark;
+        if let Some(gs) = gtk::Settings::default()
+            && gs.is_gtk_application_prefer_dark_theme() != want_dark
+        {
+            gs.set_gtk_application_prefer_dark_theme(want_dark);
+        }
+        self.apply_canvas_visuals();
     }
 
     fn rotate_by(self: &Rc<Self>, delta: i32) {
@@ -680,12 +685,10 @@ impl Window {
         self.action("zoom-fit", |t| t.active_view().set_fit_width());
         self.action("zoom-reset", |t| t.active_view().zoom_to(DPI_SCALE, None, false));
         self.action("prev-page", |t| {
-            let v = t.active_view();
-            v.scroll_to_page(v.current_page() - 1, None, true);
+            t.active_view().step_page(-1);
         });
         self.action("next-page", |t| {
-            let v = t.active_view();
-            v.scroll_to_page(v.current_page() + 1, None, true);
+            t.active_view().step_page(1);
         });
         self.action("nav-back", |t| {
             t.active_view().jump_back();
@@ -799,7 +802,9 @@ impl Window {
         });
         self.toggle_action("sidebar", s.sidebar, |t, v| {
             t.sidebar.set_visible(v);
-            t.sidebar_btn.set_active(v);
+            if t.sidebar_btn.is_active() != v {
+                t.sidebar_btn.set_active(v);
+            }
             t.sync_thumbs_active();
             store::update_settings(|s| s.sidebar = v);
         });
@@ -979,7 +984,7 @@ impl Window {
             let v = sc.value();
             store::update_settings(|s| s.brightness = v);
             if let Some(t) = w.upgrade() {
-                t.apply_theme();
+                t.apply_canvas_visuals();
             }
         });
         let w = self.weak();
@@ -987,7 +992,7 @@ impl Window {
             let v = sc.value();
             store::update_settings(|s| s.contrast = v);
             if let Some(t) = w.upgrade() {
-                t.apply_theme();
+                t.apply_canvas_visuals();
             }
         });
         let b_sc = comfort_pop.brightness.clone();

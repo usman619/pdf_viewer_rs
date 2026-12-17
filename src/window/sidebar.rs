@@ -2,6 +2,8 @@
 
 use super::*;
 
+type RowAction = Rc<dyn Fn(&Rc<Window>)>;
+
 impl Window {
     // ------------------------------------------------------------ sidebar
 
@@ -42,10 +44,15 @@ impl Window {
         b.append(&Self::row_label(text, 0));
         let del = gtk::Button::builder().icon_name("user-trash-symbolic").css_classes(["flat"]).tooltip_text("Remove").valign(gtk::Align::Center).build();
         let w = self.weak();
+        let cb: RowAction = Rc::new(on_delete);
         del.connect_clicked(move |_| {
-            if let Some(t) = w.upgrade() {
-                on_delete(&t);
-            }
+            let w2 = w.clone();
+            let cb2 = cb.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(t) = w2.upgrade() {
+                    cb2(&t);
+                }
+            });
         });
         b.append(&del);
         b

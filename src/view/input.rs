@@ -288,6 +288,7 @@ impl PdfView {
                     }
                 }
                 Key::Home => {
+                    v.record_jump();
                     if single {
                         v.scroll_to_page(0, None, false);
                     } else {
@@ -296,6 +297,7 @@ impl PdfView {
                     }
                 }
                 Key::End => {
+                    v.record_jump();
                     if single {
                         v.scroll_to_page(v.n_pages() - 1, None, false);
                     } else {

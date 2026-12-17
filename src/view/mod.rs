@@ -702,6 +702,28 @@ impl PdfView {
     // ---------------------------------------------------------------- navigation
 
     pub fn scroll_to_page(&self, page: i32, y_pt: Option<f64>, smooth: bool) {
+        self.scroll_to_page_impl(page, y_pt, smooth, 24.0);
+    }
+
+    pub fn step_page(&self, delta: i32) {
+        let next = {
+            let st = self.st();
+            if st.sizes.is_empty() {
+                return;
+            }
+            let base = if st.layout_mode != LayoutMode::SinglePage
+                && let Some((_, ty)) = st.target
+            {
+                st.page_at_y(ty + st.alloc.1 as f64 * 0.35)
+            } else {
+                st.cur_page.max(0)
+            };
+            st.step_page_from(base, delta)
+        };
+        self.scroll_to_page(next, None, true);
+    }
+
+    fn scroll_to_page_impl(&self, page: i32, y_pt: Option<f64>, smooth: bool, top_margin: f64) {
         let (switched, y) = {
             let mut st = self.st_mut();
             if st.sizes.is_empty() {
@@ -722,7 +744,7 @@ impl PdfView {
             let target_y = match y_pt {
                 Some(y) => {
                     let (_, dy) = st.pdf_to_display(p, st.page_crop(p).x1, y);
-                    py + dy * st.zoom - 24.0
+                    py + dy * st.zoom - top_margin
                 }
                 None => {
                     if st.layout_mode == LayoutMode::SinglePage {
@@ -775,7 +797,7 @@ impl PdfView {
         let dest = self.st_mut().jumps.back(jumps::JumpPos { page, y });
         self.emit_history();
         if let Some(d) = dest {
-            self.scroll_to_page(d.page, Some(d.y), false);
+            self.scroll_to_page_impl(d.page, Some(d.y), false, 0.0);
             true
         } else {
             false
@@ -787,7 +809,7 @@ impl PdfView {
         let dest = self.st_mut().jumps.forward(jumps::JumpPos { page, y });
         self.emit_history();
         if let Some(d) = dest {
-            self.scroll_to_page(d.page, Some(d.y), false);
+            self.scroll_to_page_impl(d.page, Some(d.y), false, 0.0);
             true
         } else {
             false
@@ -1006,24 +1028,28 @@ impl PdfView {
     // ---------------------------------------------------------------- overlays
 
     pub fn set_visual_theme(&self, theme: EffectiveTheme, brightness: f64, contrast: f64) {
-        {
+        let changed = {
             let mut st = self.st_mut();
+            let old = st.theme;
             st.theme = theme;
             st.brightness = brightness;
             st.contrast = contrast;
-        }
-        match theme {
-            EffectiveTheme::Dark => {
-                self.add_css_class("dark");
-                self.remove_css_class("sepia");
-            }
-            EffectiveTheme::Sepia => {
-                self.remove_css_class("dark");
-                self.add_css_class("sepia");
-            }
-            EffectiveTheme::Light => {
-                self.remove_css_class("dark");
-                self.remove_css_class("sepia");
+            old != theme
+        };
+        if changed {
+            match theme {
+                EffectiveTheme::Dark => {
+                    self.add_css_class("dark");
+                    self.remove_css_class("sepia");
+                }
+                EffectiveTheme::Sepia => {
+                    self.remove_css_class("dark");
+                    self.add_css_class("sepia");
+                }
+                EffectiveTheme::Light => {
+                    self.remove_css_class("dark");
+                    self.remove_css_class("sepia");
+                }
             }
         }
         self.queue_draw();

@@ -281,9 +281,12 @@ impl Window {
                     let p2 = pop.clone();
                     b.connect_clicked(move |_| {
                         p2.popdown();
-                        if let Some(t) = w.upgrade() {
-                            t.set_highlight_color(store_idx, c);
-                        }
+                        let w2 = w.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(t) = w2.upgrade() {
+                                t.set_highlight_color(store_idx, c);
+                            }
+                        });
                     });
                     swatches.append(&b);
                 }
@@ -354,9 +357,12 @@ impl Window {
                     .build();
                 let w = self.weak();
                 del.connect_clicked(move |_| {
-                    if let Some(t) = w.upgrade() {
-                        t.remove_highlight(store_idx);
-                    }
+                    let w2 = w.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(t) = w2.upgrade() {
+                            t.remove_highlight(store_idx);
+                        }
+                    });
                 });
                 row.append(&del);
             }
