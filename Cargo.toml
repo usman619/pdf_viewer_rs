@@ -13,6 +13,7 @@ glib = "0.22"
 gtk = { version = "0.11", package = "gtk4", features = ["v4_12"] }
 libc = "0.2.191"
 poppler = { version = "0.26", package = "poppler-rs", features = ["v23_8"] }
+regex-lite = "0.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }

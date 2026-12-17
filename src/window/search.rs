@@ -1,4 +1,4 @@
-//! Find in document: background search, hit list and navigation.
+//! Find in document: background search (plain or regex), hit list, snippets and navigation.
 
 use super::*;
 
@@ -19,13 +19,18 @@ impl Window {
             }
             tab.search.generation += 1;
             tab.search.hits.clear();
+            tab.search.snippets.clear();
             tab.search.cur = None;
             tab.search.done = false;
+            tab.search.error = None;
             (tab.view.clone(), is_active)
         };
         view.set_hits(Rc::new(vec![]), None);
         if is_active {
+            self.search_entry.remove_css_class("error");
+            self.search_count.set_tooltip_text(None);
             self.search_count.set_text("");
+            self.refresh_results_list();
         }
     }
 
@@ -38,18 +43,38 @@ impl Window {
         let query = self.search_entry.text().to_string();
         let case = self.case_btn.is_active();
         let word = self.word_btn.is_active();
+        let regex = self.regex_btn.is_active();
         let (local, password, start_page) = {
             let mut st = self.st.borrow_mut();
             let Some(tab) = st.tab_mut(tab_id) else { return };
             tab.search.query = query.clone();
             tab.search.case = case;
             tab.search.word = word;
+            tab.search.regex = regex;
             (tab.local.clone(), tab.password.clone(), tab.view.current_page())
         };
         let Some(local) = local else { return };
         if query.trim().is_empty() {
             return;
         }
+        let compiled_re = if regex {
+            match results::compile_regex(&query, case, word) {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    if let Some(tab) = self.st.borrow_mut().tab_mut(tab_id) {
+                        tab.search.error = Some(err.clone());
+                        tab.search.done = true;
+                    }
+                    self.search_entry.add_css_class("error");
+                    self.search_count.set_text("Invalid regex");
+                    self.search_count.set_tooltip_text(Some(&err));
+                    self.refresh_results_list();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let Ok(uri) = glib::filename_to_uri(&local, None) else { return };
         let uri = uri.to_string();
         let mut flags = poppler::FindFlags::MULTILINE;
@@ -69,7 +94,8 @@ impl Window {
             tab.search.generation
         };
         self.search_count.set_text("Searching…");
-        let (tx, rx) = async_channel::unbounded::<Option<(i32, Vec<RectF>)>>();
+        self.refresh_results_list();
+        let (tx, rx) = async_channel::unbounded::<Option<(i32, Vec<(RectF, String)>)>>();
         std::thread::spawn(move || {
             let Ok(doc) = crate::render::open_doc(&uri, password.as_deref()) else {
                 let _ = tx.send_blocking(None);
@@ -84,13 +110,18 @@ impl Window {
                 }
                 let i = (start_page + k) % n;
                 let Some(page) = doc.page(i) else { continue };
-                let h = page.size().1;
-                let mut rects: Vec<RectF> = page.find_text_with_options(&query, flags).iter().map(|r| RectF::from_bottom_left(r, h)).collect();
-                if !rects.is_empty() {
+                let found: Vec<(RectF, String)> = if let Some(re) = &compiled_re {
+                    let text = page.text().map(|t| t.to_string()).unwrap_or_default();
+                    let rects = pdf::text_layout(&page);
+                    results::find_regex_on_page(&text, &rects, re)
+                } else {
+                    let h = page.size().1;
+                    let mut rects: Vec<RectF> = page.find_text_with_options(&query, flags).iter().map(|r| RectF::from_bottom_left(r, h)).collect();
                     rects.sort_by(|a, b| (a.y1, a.x1).partial_cmp(&(b.y1, b.x1)).unwrap_or(std::cmp::Ordering::Equal));
-                    if tx.send_blocking(Some((i, rects))).is_err() {
-                        return;
-                    }
+                    rects.into_iter().map(|r| (r, results::snippet_for_rect(&page, r))).collect()
+                };
+                if !found.is_empty() && tx.send_blocking(Some((i, found))).is_err() {
+                    return;
                 }
             }
             let _ = tx.send_blocking(None);
@@ -104,13 +135,22 @@ impl Window {
                     return;
                 }
                 match msg {
-                    Some((page, rects)) => t.add_hits(tab_id, page, rects),
+                    Some((page, found)) => t.add_hits(tab_id, page, found),
                     None => {
-                        if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
-                            tab.search.done = true;
-                        }
+                        let empty_hits = {
+                            let mut st = t.st.borrow_mut();
+                            if let Some(tab) = st.tab_mut(tab_id) {
+                                tab.search.done = true;
+                                tab.search.hits.is_empty()
+                            } else {
+                                false
+                            }
+                        };
                         if t.active_tab_id() == tab_id {
                             t.update_count();
+                            if empty_hits {
+                                t.refresh_results_list();
+                            }
                         }
                         return;
                     }
@@ -119,17 +159,22 @@ impl Window {
         });
     }
 
-    pub(super) fn add_hits(self: &Rc<Self>, tab_id: u64, page: i32, rects: Vec<RectF>) {
+    pub(super) fn add_hits(self: &Rc<Self>, tab_id: u64, page: i32, found: Vec<(RectF, String)>) {
         let jump;
         let is_active;
+        let pos;
+        let snippets: Vec<String>;
         {
             let mut st = self.st.borrow_mut();
             is_active = st.active_tab == tab_id;
             let Some(tab) = st.tab_mut(tab_id) else { return };
             let s = &mut tab.search;
-            let pos = s.hits.partition_point(|h| h.0 < page);
-            let n = rects.len();
+            pos = s.hits.partition_point(|h| h.0 < page);
+            let n = found.len();
+            let (rects, snips): (Vec<RectF>, Vec<String>) = found.into_iter().unzip();
+            snippets = snips.clone();
             s.hits.splice(pos..pos, rects.into_iter().map(|r| (page, r)));
+            s.snippets.splice(pos..pos, snips);
             match s.cur {
                 Some(c) if c >= pos => s.cur = Some(c + n),
                 None => s.cur = Some(pos),
@@ -138,8 +183,11 @@ impl Window {
             jump = s.hits.len() == n; // first batch
         }
         self.push_hits_for(tab_id);
-        if jump && is_active {
-            self.focus_hit();
+        if is_active {
+            self.insert_results_rows(pos, page, &snippets, jump);
+            if jump {
+                self.focus_hit();
+            }
         }
     }
 
@@ -153,25 +201,34 @@ impl Window {
         view.set_hits(hits, cur);
         if is_active {
             self.update_count();
+            self.select_current_result();
         }
     }
 
     pub(super) fn update_count(&self) {
-        let text = {
+        let (text, err) = {
             let st = self.st.borrow();
             let Some(tab) = st.active() else {
                 self.search_count.set_text("");
                 return;
             };
             let s = &tab.search;
-            if s.query.trim().is_empty() {
-                String::new()
+            if let Some(e) = &s.error {
+                ("Invalid regex".to_string(), Some(e.clone()))
+            } else if s.query.trim().is_empty() {
+                (String::new(), None)
             } else if s.hits.is_empty() {
-                if s.done { "No matches".to_string() } else { "Searching…".to_string() }
+                (if s.done { "No matches".to_string() } else { "Searching…".to_string() }, None)
             } else {
-                format!("{} of {}{}", s.cur.map(|c| c + 1).unwrap_or(0), s.hits.len(), if s.done { "" } else { "+" })
+                (format!("{} of {}{}", s.cur.map(|c| c + 1).unwrap_or(0), s.hits.len(), if s.done { "" } else { "+" }), None)
             }
         };
+        if err.is_some() {
+            self.search_entry.add_css_class("error");
+        } else {
+            self.search_entry.remove_css_class("error");
+        }
+        self.search_count.set_tooltip_text(err.as_deref());
         self.search_count.set_text(&text);
     }
 
@@ -186,6 +243,20 @@ impl Window {
             }
             let c = tab.search.cur.map(|c| c as i64).unwrap_or(-1);
             tab.search.cur = Some(((c + d).rem_euclid(n)) as usize);
+        }
+        self.push_hits_for(tab_id);
+        self.focus_hit();
+    }
+
+    pub(super) fn jump_to_hit(self: &Rc<Self>, idx: usize) {
+        let tab_id = self.active_tab_id();
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            if idx >= tab.search.hits.len() {
+                return;
+            }
+            tab.search.cur = Some(idx);
         }
         self.push_hits_for(tab_id);
         self.focus_hit();

@@ -273,7 +273,7 @@ impl Window {
     }
 
     pub(super) fn sync_chrome_to_active_tab(self: &Rc<Self>) {
-        let (has_doc, name, doc_title, view, loading_vis, loading_text, loading_frac, query, case, word) = {
+        let (has_doc, name, doc_title, view, loading_vis, loading_text, loading_frac, query, case, word, regex) = {
             let st = self.st.borrow();
             let Some(tab) = st.active() else { return };
             (
@@ -287,6 +287,7 @@ impl Window {
                 tab.search.query.clone(),
                 tab.search.case,
                 tab.search.word,
+                tab.search.regex,
             )
         };
 
@@ -323,8 +324,10 @@ impl Window {
         }
         self.case_btn.set_active(case);
         self.word_btn.set_active(word);
+        self.regex_btn.set_active(regex);
         self.st.borrow_mut().suppress_search = false;
         self.update_count();
+        self.refresh_results_list();
 
         // Refresh sidebar for active tab.
         if let Some(doc) = view.document() {

@@ -899,6 +899,7 @@ dependencies = [
  "gtk4",
  "libc",
  "poppler-rs",
+ "regex-lite",
  "serde",
  "serde_json",
  "symphonia",

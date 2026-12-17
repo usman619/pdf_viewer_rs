@@ -16,6 +16,7 @@ use std::time::Duration;
 
 mod open;
 mod recent;
+mod results;
 mod search;
 mod sidebar;
 mod tabs;
@@ -25,11 +26,14 @@ struct Search {
     query: String,
     case: bool,
     word: bool,
+    regex: bool,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
     hits: Vec<(i32, RectF)>,
+    snippets: Vec<String>,
     cur: Option<usize>,
     done: bool,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -81,11 +85,13 @@ pub struct Window {
     search_count: gtk::Label,
     case_btn: gtk::ToggleButton,
     word_btn: gtk::ToggleButton,
+    regex_btn: gtk::ToggleButton,
     sidebar: gtk::Box,
     sidebar_btn: gtk::ToggleButton,
     outline_list: gtk::ListBox,
     bm_list: gtk::ListBox,
     hl_list: gtk::ListBox,
+    results_list: gtk::ListBox,
     loading: gtk::Box,
     loading_label: gtk::Label,
     loading_bar: gtk::ProgressBar,
@@ -243,6 +249,7 @@ impl Window {
         s_next.set_action_name(Some("win.find-next"));
         let case_btn = gtk::ToggleButton::builder().label("Aa").tooltip_text("Match case").build();
         let word_btn = gtk::ToggleButton::builder().label("W").tooltip_text("Whole words").build();
+        let regex_btn = gtk::ToggleButton::builder().label(".*").tooltip_text("Regular expression").build();
         let search_count = gtk::Label::builder().width_chars(12).css_classes(["dim-label"]).build();
         let web_btn = icon_btn("web-browser-symbolic", "Search the web (Ctrl+E)");
         web_btn.set_action_name(Some("win.web-search"));
@@ -251,7 +258,15 @@ impl Window {
         nav.add_css_class("linked");
         nav.append(&s_prev);
         nav.append(&s_next);
-        for w in [search_entry.upcast_ref::<gtk::Widget>(), nav.upcast_ref(), case_btn.upcast_ref(), word_btn.upcast_ref(), search_count.upcast_ref(), web_btn.upcast_ref()] {
+        for w in [
+            search_entry.upcast_ref::<gtk::Widget>(),
+            nav.upcast_ref(),
+            case_btn.upcast_ref(),
+            word_btn.upcast_ref(),
+            regex_btn.upcast_ref(),
+            search_count.upcast_ref(),
+            web_btn.upcast_ref(),
+        ] {
             sbox.append(w);
         }
         let search_bar = gtk::SearchBar::builder().child(&sbox).show_close_button(true).build();
@@ -268,10 +283,12 @@ impl Window {
         let outline_list = mk_list();
         let bm_list = mk_list();
         let hl_list = mk_list();
+        let results_list = mk_list();
         // Icon-only tabs (the title becomes the tooltip).
         stack.add_titled(&scrolled(&outline_list), Some("outline"), "Contents").set_icon_name("view-list-symbolic");
         stack.add_titled(&scrolled(&bm_list), Some("bookmarks"), "Bookmarks").set_icon_name("user-bookmarks-symbolic");
         stack.add_titled(&scrolled(&hl_list), Some("highlights"), "Highlights").set_icon_name("document-edit-symbolic");
+        stack.add_titled(&scrolled(&results_list), Some("results"), "Search Results").set_icon_name("system-search-symbolic");
         let switcher = gtk::StackSwitcher::builder().stack(&stack).halign(gtk::Align::Center).margin_top(6).margin_bottom(6).css_classes(["sidebar-switcher"]).build();
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.append(&switcher);
@@ -403,11 +420,13 @@ impl Window {
             search_count,
             case_btn,
             word_btn,
+            regex_btn,
             sidebar,
             sidebar_btn,
             outline_list,
             bm_list,
             hl_list,
+            results_list,
             loading,
             loading_label,
             loading_bar,
@@ -755,7 +774,7 @@ impl Window {
             glib::Propagation::Proceed
         });
         self.search_entry.add_controller(keys);
-        for b in [&self.case_btn, &self.word_btn] {
+        for b in [&self.case_btn, &self.word_btn, &self.regex_btn] {
             let w = self.weak();
             b.connect_toggled(move |_| {
                 if let Some(t) = w.upgrade() {
@@ -808,6 +827,12 @@ impl Window {
             if let Some(h) = store::doc(&key).highlights.get(row.index() as usize) {
                 let y = h.rects.first().map(|r| r[1]).unwrap_or(0.0);
                 t.active_view().scroll_to_page(h.page, Some(y), false);
+            }
+        });
+        let w = self.weak();
+        self.results_list.connect_row_activated(move |_, row| {
+            if let Some(t) = w.upgrade() {
+                t.jump_to_hit(row.index() as usize);
             }
         });
 
