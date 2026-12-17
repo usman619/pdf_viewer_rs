@@ -7,15 +7,26 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   rendered on background threads into GPU textures, and only visible pages (±1) are kept.
 - **Zoom**: Ctrl+wheel, pinch, Ctrl +/-, Ctrl+0 (fit width), Ctrl+1 (100%). Zoom stays anchored at the pointer.
   While you zoom, existing textures are scaled, then re-rendered sharp once you stop.
-- **Sidebar** (F9): table of contents, bookmarks, highlights.
+- **Page layouts & navigation**:
+  - Continuous single column, **two-page book spread** (with optional "cover page alone"), and **single-page**
+    mode — selectable from the View & Comfort popover or main menu and remembered;
+  - **Rotate pages** 90° clockwise/counterclockwise (`Ctrl+R` / `Ctrl+Shift+R`), remembered per document;
+  - **Back / forward jump history** (`Alt+Left` / `Alt+Right` and header buttons) for links, contents,
+    bookmarks, highlights, thumbnails, search hits and page jumps (not ordinary scrolling).
+- **Sidebar** (F9): table of contents, bookmarks, highlights, and a lazy **page thumbnail strip**.
 - **Find** (Ctrl+F): runs on a background thread starting at the current page, with case and whole-word
   options and Enter / Shift+Enter to move between matches.
 - **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights**, Ctrl+E **searches the web**.
   Right-click for the context menu. Links in the PDF are clickable.
 - **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position and zoom are remembered per document
   in `~/.local/share/pdfv/state.json`.
-- **Dark mode** (Ctrl+I): dark UI, and pages are inverted with hue rotation so images and colored
-  links keep their colors.
+- **Reading comfort**:
+  - **Themes** (`Ctrl+I` cycles Light / Sepia / Dark, or choose **Auto (System)** / Light / Sepia / Dark from
+    the menu or popover). Dark mode inverts with hue rotation so images and colored links keep their colors;
+    Auto follows the system color-scheme preference via the XDG Desktop Portal;
+  - **Brightness & contrast** sliders in the View & Comfort popover, applied at draw time via a GPU color
+    matrix with no page re-rendering;
+  - **Auto-crop blank margins** (`Ctrl+Shift+M`), detected off the UI thread and remembered per document.
 - **Read aloud** (F5 = play/pause, Shift+F5 = stop) with Microsoft Edge neural voices:
   - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
     (detected from the page layout); the first chunk is short so speech starts quickly;
@@ -64,9 +75,11 @@ PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnosti
 Source layout (`src/`):
 - `main.rs` – application entry.
 - `window/` – main window: `mod.rs` (widgets, actions), `open.rs` (loading, passwords), `sidebar.rs`
-  (contents / bookmarks / highlights, context menu), `search.rs` (find).
+  (contents / bookmarks / highlights, context menu), `thumbs.rs` (lazy page thumbnail strip),
+  `comfort.rs` (layout & reading comfort popover), `theme.rs` (XDG portal auto theme), `search.rs` (find).
 - `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
-  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard).
+  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard), `color.rs` (theme & brightness/contrast
+  matrix, tested), `jumps.rs` (back/forward jump history, tested), `crop.rs` (auto-crop margin detection, tested).
 - `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
   `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing); `audio.rs` is the gapless audio output.
 - `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `store.rs` (settings, bookmarks,

@@ -154,6 +154,9 @@ impl Window {
             st.search.cur.and_then(|c| st.search.hits.get(c).copied())
         };
         if let Some((p, r)) = hit {
+            if p != self.view.current_page() {
+                self.view.record_jump();
+            }
             self.view.ensure_visible(p, r);
         }
     }
