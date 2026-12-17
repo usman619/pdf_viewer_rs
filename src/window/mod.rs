@@ -134,7 +134,7 @@ pdfview.sepia { background-color: #d8ccb8; }
 .tts-bar { padding: 6px 10px; border-top: 1px solid alpha(currentColor, 0.15); }
 .page-entry { min-width: 0; }
 .tab-bar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
-.tab-item { padding: 3px 6px 3px 10px; border-radius: 6px; border: 1px solid transparent; }
+.tab-item { min-width: 140px; padding: 3px 6px 3px 10px; border-radius: 6px; border: 1px solid transparent; }
 .tab-item:hover { background-color: alpha(currentColor, 0.06); }
 .tab-item.active-tab { background-color: alpha(currentColor, 0.12); border-color: alpha(currentColor, 0.15); font-weight: 600; }
 .tab-close { min-width: 18px; min-height: 18px; padding: 0; }

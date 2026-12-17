@@ -110,11 +110,17 @@ impl Window {
         self.tab_stack.add_named(&sw, Some(&stack_name));
 
         // Build tab widget for the tab bar.
-        let tab_widget = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).css_classes(["tab-item"]).build();
+        let tab_widget = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .hexpand(false)
+            .css_classes(["tab-item"])
+            .build();
         let tab_label = gtk::Label::builder()
             .label("New Tab")
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(24)
+            .width_chars(12)
+            .max_width_chars(20)
             .xalign(0.0)
             .hexpand(true)
             .build();
