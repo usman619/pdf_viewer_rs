@@ -2,6 +2,7 @@
 //! vertically, draws pre-rendered GPU textures for visible pages only, and
 //! handles smooth scrolling, zoom, selection, links and overlays.
 
+use crate::highlights::ViewHighlight;
 use crate::pdf::{self, Dest, Link, LinkTarget, RectF};
 use crate::render::{Job, RenderPool, Rendered};
 use gtk::subclass::prelude::*;
@@ -83,7 +84,7 @@ pub struct State {
     dark: bool,
     hits: Rc<Vec<(i32, RectF)>>,
     cur_hit: Option<usize>,
-    highlights: Vec<(i32, Vec<RectF>)>,
+    highlights: Vec<ViewHighlight>,
     selection: Option<Selection>,
     tts: Vec<(i32, RectF)>,
     links: HashMap<i32, Rc<Vec<Link>>>,
@@ -670,7 +671,7 @@ impl PdfView {
         self.queue_draw();
     }
 
-    pub fn set_highlights(&self, h: Vec<(i32, Vec<RectF>)>) {
+    pub fn set_highlights(&self, h: Vec<ViewHighlight>) {
         self.st_mut().highlights = h;
         self.queue_draw();
     }
@@ -678,7 +679,7 @@ impl PdfView {
     pub fn highlight_at(&self, x: f64, y: f64) -> Option<usize> {
         let (p, px, py) = self.point_at(x, y)?;
         let st = self.st();
-        st.highlights.iter().rposition(|(hp, rs)| *hp == p && rs.iter().any(|r| r.contains(px, py)))
+        st.highlights.iter().rposition(|h| h.page == p && h.rects.iter().any(|r| r.contains(px, py)))
     }
 
     pub fn set_tts(&self, rects: Vec<(i32, RectF)>) {
