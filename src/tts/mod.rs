@@ -112,7 +112,7 @@ struct St {
 type StatusCallback = Rc<dyn Fn(Status)>;
 
 pub struct Tts {
-    view: PdfView,
+    view: RefCell<PdfView>,
     st: RefCell<St>,
     player: RefCell<Option<Player>>,
     tx: async_channel::Sender<SynthResult>,
@@ -123,7 +123,7 @@ impl Tts {
     pub fn new(view: &PdfView, voice: String, rate: i32, follow: bool, skip_margins: bool) -> Rc<Self> {
         let (tx, rx) = async_channel::unbounded::<SynthResult>();
         let this = Rc::new(Self {
-            view: view.clone(),
+            view: RefCell::new(view.clone()),
             st: RefCell::new(St { voice, rate, follow, skip_margins, ..Default::default() }),
             player: RefCell::new(None),
             tx,
@@ -147,6 +147,11 @@ impl Tts {
         if let Some(cb) = cb {
             cb(s);
         }
+    }
+
+    pub fn set_view(&self, view: &PdfView) {
+        self.stop();
+        *self.view.borrow_mut() = view.clone();
     }
 
     pub fn set_document(&self, doc: Option<poppler::Document>) {
@@ -337,7 +342,7 @@ impl Tts {
         if let Some(p) = self.player.borrow().as_ref() {
             p.suspend();
         }
-        self.view.set_tts(vec![]);
+        self.view.borrow().set_tts(vec![]);
         self.status(Status::Idle);
     }
 
@@ -559,9 +564,10 @@ impl Tts {
 
     fn show(&self, page: i32, rects: Vec<RectF>) {
         let follow = self.st.borrow().follow;
+        let view = self.view.borrow().clone();
         if let Some(first) = rects.iter().copied().reduce(|a, b| a.union(&b)).filter(|_| follow) {
-            self.view.ensure_visible(page, first);
+            view.ensure_visible(page, first);
         }
-        self.view.set_tts(rects.into_iter().map(|r| (page, r)).collect());
+        view.set_tts(rects.into_iter().map(|r| (page, r)).collect());
     }
 }

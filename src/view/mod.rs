@@ -70,6 +70,8 @@ type Drag = (f64, f64, Option<(i32, f64, f64)>, bool);
 
 pub struct State {
     doc: Option<poppler::Document>,
+    uri: Option<String>,
+    password: Option<String>,
     sizes: Vec<(f64, f64)>,
     max_w: f64,
     ys: Vec<f64>,
@@ -117,6 +119,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             doc: None,
+            uri: None,
+            password: None,
             sizes: vec![],
             max_w: 1.0,
             ys: vec![],
@@ -317,7 +321,7 @@ impl PdfView {
 
     pub fn load(&self, uri: &str, password: Option<String>, doc: poppler::Document, restore: Option<(i32, f64)>, zoom: Option<f64>) {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 2);
-        let pool = RenderPool::new(uri, password, threads);
+        let pool = RenderPool::new(uri, password.clone(), threads);
         let rx = pool.rx.clone();
         let generation = {
             let mut st = self.st_mut();
@@ -329,6 +333,8 @@ impl PdfView {
             st.max_w = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
             st.sizes = sizes;
             st.doc = Some(doc);
+            st.uri = Some(uri.to_string());
+            st.password = password;
             st.cache.clear();
             st.links.clear();
             st.hits = Rc::new(vec![]);
@@ -380,6 +386,49 @@ impl PdfView {
         if let Some(p) = self.st_mut().pool.take() {
             p.stop();
         }
+    }
+
+    /// Release GPU textures and stop worker threads for a hidden/background tab.
+    pub fn suspend_rendering(&self) {
+        let mut st = self.st_mut();
+        st.cache.clear();
+        if let Some(p) = st.pool.take() {
+            p.stop();
+        }
+        st.pool_gen += 1;
+        if let Some(id) = st.render_timer.take() {
+            id.remove();
+        }
+    }
+
+    /// Restart worker threads and render visible pages when a tab becomes active again.
+    pub fn resume_rendering(&self) {
+        let (rx, generation) = {
+            let mut st = self.st_mut();
+            if st.pool.is_some() || st.doc.is_none() {
+                return;
+            }
+            let Some(uri) = st.uri.clone() else { return };
+            let password = st.password.clone();
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 2);
+            let pool = RenderPool::new(&uri, password, threads);
+            let rx = pool.rx.clone();
+            st.pool = Some(pool);
+            st.pool_gen += 1;
+            (rx, st.pool_gen)
+        };
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(r) = rx.recv().await {
+                let Some(v) = weak.upgrade() else { break };
+                if v.st().pool_gen != generation {
+                    break;
+                }
+                v.on_rendered(r);
+            }
+        });
+        self.schedule_renders();
+        self.queue_draw();
     }
 
     fn on_rendered(&self, r: Rendered) {

@@ -32,7 +32,9 @@ impl Window {
             self.outline_list.append(&label);
             dests.push(it.dest);
         }
-        self.st.borrow_mut().outline = dests;
+        if let Some(tab) = self.st.borrow_mut().active_mut() {
+            tab.outline = dests;
+        }
     }
 
     pub(super) fn list_row(self: &Rc<Self>, text: &str, on_delete: impl Fn(&Rc<Self>) + 'static) -> gtk::Box {
@@ -51,7 +53,7 @@ impl Window {
 
     pub(super) fn refresh_bookmarks(self: &Rc<Self>) {
         self.bm_list.remove_all();
-        let Some(key) = self.st.borrow().key.clone() else { return };
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         let bms = store::doc(&key).bookmarks;
         if bms.is_empty() {
             self.bm_list.append(&gtk::Label::builder().label("No bookmarks yet (Ctrl+D)").css_classes(["dim-label"]).margin_top(12).build());
@@ -71,9 +73,9 @@ impl Window {
     }
 
     pub(super) fn add_bookmark(self: &Rc<Self>, page: i32, y: f64) {
-        let Some(key) = self.st.borrow().key.clone() else { return };
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         let snippet = self
-            .view
+            .active_view()
             .document()
             .and_then(|d| d.page(page))
             .and_then(|p| {
@@ -99,9 +101,9 @@ impl Window {
 
     pub(super) fn refresh_highlights(self: &Rc<Self>) {
         self.hl_list.remove_all();
-        let Some(key) = self.st.borrow().key.clone() else { return };
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         let hls = store::doc(&key).highlights;
-        self.view.set_highlights(
+        self.active_view().set_highlights(
             hls.iter().map(|h| (h.page, h.rects.iter().map(|r| RectF::new(r[0], r[1], r[2], r[3])).collect())).collect(),
         );
         if hls.is_empty() {
@@ -115,8 +117,9 @@ impl Window {
     }
 
     pub(super) fn add_highlight(self: &Rc<Self>) {
-        let Some(key) = self.st.borrow().key.clone() else { return };
-        let Some((page, rects, text)) = self.view.selection() else { return };
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
+        let view = self.active_view();
+        let Some((page, rects, text)) = view.selection() else { return };
         store::update_doc(&key, |d| {
             d.highlights.push(Highlight { page, rects: rects.iter().map(|r| [r.x1, r.y1, r.x2, r.y2]).collect(), text });
             d.highlights.sort_by(|a, b| {
@@ -125,12 +128,12 @@ impl Window {
                 (a.page, ya).partial_cmp(&(b.page, yb)).unwrap_or(std::cmp::Ordering::Equal)
             });
         });
-        self.view.clear_selection();
+        view.clear_selection();
         self.refresh_highlights();
     }
 
     pub(super) fn remove_highlight(self: &Rc<Self>, i: usize) {
-        let Some(key) = self.st.borrow().key.clone() else { return };
+        let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         store::update_doc(&key, |d| {
             if i < d.highlights.len() {
                 d.highlights.remove(i);
@@ -145,14 +148,14 @@ impl Window {
         if !self.has_doc() {
             return;
         }
-        let ctx = self.view.point_at(x, y);
-        let hl = self.view.highlight_at(x, y);
-        {
-            let mut st = self.st.borrow_mut();
-            st.ctx = ctx;
-            st.ctx_hl = hl;
+        let view = self.active_view();
+        let ctx = view.point_at(x, y);
+        let hl = view.highlight_at(x, y);
+        if let Some(tab) = self.st.borrow_mut().active_mut() {
+            tab.ctx = ctx;
+            tab.ctx_hl = hl;
         }
-        let sel = self.view.selection().is_some();
+        let sel = view.selection().is_some();
         self.set_enabled("remove-highlight", hl.is_some());
         self.set_enabled("tts-here", ctx.is_some());
         self.set_enabled("bookmark-here", ctx.is_some());
@@ -164,7 +167,7 @@ impl Window {
 
     pub(super) fn web_search(self: &Rc<Self>) {
         let text = self
-            .view
+            .active_view()
             .selection()
             .map(|s| s.2)
             .filter(|s| !s.trim().is_empty())

@@ -6,24 +6,45 @@ impl Window {
     // ------------------------------------------------------------ search
 
     pub(super) fn clear_search(&self) {
-        let mut st = self.st.borrow_mut();
-        if let Some(c) = st.search.cancel.take() {
-            c.store(true, Ordering::Relaxed);
+        self.clear_search_for(self.active_tab_id());
+    }
+
+    pub(super) fn clear_search_for(&self, tab_id: u64) {
+        let (view, is_active) = {
+            let mut st = self.st.borrow_mut();
+            let is_active = st.active_tab == tab_id;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            if let Some(c) = tab.search.cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            tab.search.generation += 1;
+            tab.search.hits.clear();
+            tab.search.cur = None;
+            tab.search.done = false;
+            (tab.view.clone(), is_active)
+        };
+        view.set_hits(Rc::new(vec![]), None);
+        if is_active {
+            self.search_count.set_text("");
         }
-        st.search.generation += 1;
-        st.search.hits.clear();
-        st.search.cur = None;
-        drop(st);
-        self.view.set_hits(Rc::new(vec![]), None);
-        self.search_count.set_text("");
     }
 
     pub(super) fn start_search(self: &Rc<Self>) {
-        self.clear_search();
+        if self.st.borrow().suppress_search {
+            return;
+        }
+        let tab_id = self.active_tab_id();
+        self.clear_search_for(tab_id);
         let query = self.search_entry.text().to_string();
-        let (local, password) = {
-            let st = self.st.borrow();
-            (st.local.clone(), st.password.clone())
+        let case = self.case_btn.is_active();
+        let word = self.word_btn.is_active();
+        let (local, password, start_page) = {
+            let mut st = self.st.borrow_mut();
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            tab.search.query = query.clone();
+            tab.search.case = case;
+            tab.search.word = word;
+            (tab.local.clone(), tab.password.clone(), tab.view.current_page())
         };
         let Some(local) = local else { return };
         if query.trim().is_empty() {
@@ -32,20 +53,20 @@ impl Window {
         let Ok(uri) = glib::filename_to_uri(&local, None) else { return };
         let uri = uri.to_string();
         let mut flags = poppler::FindFlags::MULTILINE;
-        if self.case_btn.is_active() {
+        if case {
             flags |= poppler::FindFlags::CASE_SENSITIVE;
         }
-        if self.word_btn.is_active() {
+        if word {
             flags |= poppler::FindFlags::WHOLE_WORDS_ONLY;
         }
         let flag_bits = flags.bits();
-        let start_page = self.view.current_page();
         let cancel = Arc::new(AtomicBool::new(false));
         let generation = {
             let mut st = self.st.borrow_mut();
-            st.search.cancel = Some(cancel.clone());
-            st.search.done = false;
-            st.search.generation
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            tab.search.cancel = Some(cancel.clone());
+            tab.search.done = false;
+            tab.search.generation
         };
         self.search_count.set_text("Searching…");
         let (tx, rx) = async_channel::unbounded::<Option<(i32, Vec<RectF>)>>();
@@ -78,14 +99,19 @@ impl Window {
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
                 let Some(t) = w.upgrade() else { return };
-                if t.st.borrow().search.generation != generation {
+                let valid = t.st.borrow().tab(tab_id).is_some_and(|tab| tab.search.generation == generation);
+                if !valid {
                     return;
                 }
                 match msg {
-                    Some((page, rects)) => t.add_hits(page, rects),
+                    Some((page, rects)) => t.add_hits(tab_id, page, rects),
                     None => {
-                        t.st.borrow_mut().search.done = true;
-                        t.update_count();
+                        if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
+                            tab.search.done = true;
+                        }
+                        if t.active_tab_id() == tab_id {
+                            t.update_count();
+                        }
                         return;
                     }
                 }
@@ -93,11 +119,14 @@ impl Window {
         });
     }
 
-    pub(super) fn add_hits(self: &Rc<Self>, page: i32, rects: Vec<RectF>) {
+    pub(super) fn add_hits(self: &Rc<Self>, tab_id: u64, page: i32, rects: Vec<RectF>) {
         let jump;
+        let is_active;
         {
             let mut st = self.st.borrow_mut();
-            let s = &mut st.search;
+            is_active = st.active_tab == tab_id;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            let s = &mut tab.search;
             let pos = s.hits.partition_point(|h| h.0 < page);
             let n = rects.len();
             s.hits.splice(pos..pos, rects.into_iter().map(|r| (page, r)));
@@ -108,53 +137,68 @@ impl Window {
             }
             jump = s.hits.len() == n; // first batch
         }
-        self.push_hits();
-        if jump {
+        self.push_hits_for(tab_id);
+        if jump && is_active {
             self.focus_hit();
         }
     }
 
-    pub(super) fn push_hits(&self) {
-        let (hits, cur) = {
+    pub(super) fn push_hits_for(&self, tab_id: u64) {
+        let (view, hits, cur, is_active) = {
             let st = self.st.borrow();
-            (Rc::new(st.search.hits.clone()), st.search.cur)
+            let is_active = st.active_tab == tab_id;
+            let Some(tab) = st.tab(tab_id) else { return };
+            (tab.view.clone(), Rc::new(tab.search.hits.clone()), tab.search.cur, is_active)
         };
-        self.view.set_hits(hits, cur);
-        self.update_count();
+        view.set_hits(hits, cur);
+        if is_active {
+            self.update_count();
+        }
     }
 
     pub(super) fn update_count(&self) {
-        let st = self.st.borrow();
-        let s = &st.search;
-        let text = if s.hits.is_empty() {
-            if s.done { "No matches".to_string() } else { "Searching…".to_string() }
-        } else {
-            format!("{} of {}{}", s.cur.map(|c| c + 1).unwrap_or(0), s.hits.len(), if s.done { "" } else { "+" })
+        let text = {
+            let st = self.st.borrow();
+            let Some(tab) = st.active() else {
+                self.search_count.set_text("");
+                return;
+            };
+            let s = &tab.search;
+            if s.query.trim().is_empty() {
+                String::new()
+            } else if s.hits.is_empty() {
+                if s.done { "No matches".to_string() } else { "Searching…".to_string() }
+            } else {
+                format!("{} of {}{}", s.cur.map(|c| c + 1).unwrap_or(0), s.hits.len(), if s.done { "" } else { "+" })
+            }
         };
         self.search_count.set_text(&text);
     }
 
     pub(super) fn step_hit(self: &Rc<Self>, d: i64) {
+        let tab_id = self.active_tab_id();
         {
             let mut st = self.st.borrow_mut();
-            let n = st.search.hits.len() as i64;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            let n = tab.search.hits.len() as i64;
             if n == 0 {
                 return;
             }
-            let c = st.search.cur.map(|c| c as i64).unwrap_or(-1);
-            st.search.cur = Some(((c + d).rem_euclid(n)) as usize);
+            let c = tab.search.cur.map(|c| c as i64).unwrap_or(-1);
+            tab.search.cur = Some(((c + d).rem_euclid(n)) as usize);
         }
-        self.push_hits();
+        self.push_hits_for(tab_id);
         self.focus_hit();
     }
 
     pub(super) fn focus_hit(&self) {
-        let hit = {
+        let (view, hit) = {
             let st = self.st.borrow();
-            st.search.cur.and_then(|c| st.search.hits.get(c).copied())
+            let Some(tab) = st.active() else { return };
+            (tab.view.clone(), tab.search.cur.and_then(|c| tab.search.hits.get(c).copied()))
         };
         if let Some((p, r)) = hit {
-            self.view.ensure_visible(p, r);
+            view.ensure_visible(p, r);
         }
     }
 }

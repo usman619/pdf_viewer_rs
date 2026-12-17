@@ -1,11 +1,11 @@
-//! Main window: header bar, sidebar (contents / bookmarks / highlights),
+//! Main window: header bar, tab bar, sidebar (contents / bookmarks / highlights),
 //! find bar, read-aloud bar, loading overlay and all actions.
 
+use crate::loader::{self, LoadMsg};
 use crate::pdf::{self, RectF};
 use crate::store::{self, Bookmark, Highlight};
 use crate::tts::{self, Status, Tts};
 use crate::view::{PdfView, DPI_SCALE};
-use crate::loader::{self, LoadMsg};
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -17,9 +17,13 @@ use std::time::Duration;
 mod open;
 mod search;
 mod sidebar;
+mod tabs;
 
 #[derive(Default)]
 struct Search {
+    query: String,
+    case: bool,
+    word: bool,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
     hits: Vec<(i32, RectF)>,
@@ -29,21 +33,43 @@ struct Search {
 
 #[derive(Default)]
 struct WinSt {
-    key: Option<String>,
-    local: Option<PathBuf>,
-    password: Option<String>,
-    outline: Vec<Option<pdf::Dest>>,
-    load_cancel: Option<gio::Cancellable>,
-    load_gen: u64,
-    search: Search,
-    ctx: Option<(i32, f64, f64)>,
-    ctx_hl: Option<usize>,
+    tabs: Vec<tabs::Tab>,
+    active_tab: u64,
+    next_tab_id: u64,
+    dark: bool,
+    suppress_search: bool,
+    tts_tab: Option<u64>,
     toast_timer: Option<glib::SourceId>,
+}
+
+impl WinSt {
+    fn active(&self) -> Option<&tabs::Tab> {
+        self.tabs.iter().find(|t| t.id == self.active_tab)
+    }
+
+    fn active_mut(&mut self) -> Option<&mut tabs::Tab> {
+        let id = self.active_tab;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn tab(&self, id: u64) -> Option<&tabs::Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut tabs::Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn find_by_key(&self, key: &str) -> Option<u64> {
+        self.tabs.iter().find(|t| t.key.as_deref() == Some(key)).map(|t| t.id)
+    }
 }
 
 pub struct Window {
     pub win: gtk::ApplicationWindow,
-    view: PdfView,
+    tab_bar: gtk::Box,
+    tab_strip: gtk::Box,
+    tab_stack: gtk::Stack,
     title: gtk::Label,
     page_entry: gtk::Entry,
     page_total: gtk::Label,
@@ -86,6 +112,11 @@ pdfview.dark { background-color: #161616; }
 .empty-title { font-size: 20px; font-weight: bold; }
 .tts-bar { padding: 6px 10px; border-top: 1px solid alpha(currentColor, 0.15); }
 .page-entry { min-width: 0; }
+.tab-bar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
+.tab-item { padding: 3px 6px 3px 10px; border-radius: 6px; border: 1px solid transparent; }
+.tab-item:hover { background-color: alpha(currentColor, 0.06); }
+.tab-item.active-tab { background-color: alpha(currentColor, 0.12); border-color: alpha(currentColor, 0.15); font-weight: 600; }
+.tab-close { min-width: 18px; min-height: 18px; padding: 0; }
 "#;
 
 pub fn load_css() {
@@ -105,6 +136,13 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 }
 
 impl Window {
+    /// Return an existing Window owned by `app` (active window preferred), if any.
+    pub fn existing(app: &gtk::Application) -> Option<Rc<Self>> {
+        let candidate = app.active_window().or_else(|| app.windows().into_iter().next())?;
+        let app_win = candidate.downcast::<gtk::ApplicationWindow>().ok()?;
+        unsafe { app_win.data::<Rc<Window>>("pdfv-ctrl").map(|p| p.as_ref().clone()) }
+    }
+
     pub fn new(app: &gtk::Application) -> Rc<Self> {
         let settings = store::settings();
         let win = gtk::ApplicationWindow::builder().application(app).title("PDF Viewer").default_width(1100).default_height(850).build();
@@ -133,6 +171,9 @@ impl Window {
         header.set_title_widget(Some(&title));
 
         let menu = gio::Menu::new();
+        let m0 = gio::Menu::new();
+        m0.append(Some("New Tab"), Some("win.new-tab"));
+        menu.append_section(None, &m0);
         let m1 = gio::Menu::new();
         m1.append(Some("Dark Mode"), Some("win.dark"));
         m1.append(Some("Fit Width"), Some("win.zoom-fit"));
@@ -171,6 +212,21 @@ impl Window {
         zoom_box.append(&zoom_in);
         header.pack_end(&zoom_box);
         win.set_titlebar(Some(&header));
+
+        // ---------------- tab bar (auto-hidden when only 1 tab is open)
+        let tab_strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).hexpand(true).build();
+        let tab_scroll = gtk::ScrolledWindow::builder()
+            .child(&tab_strip)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .build();
+        let new_tab_btn = icon_btn("tab-new-symbolic", "New tab (Ctrl+T)");
+        new_tab_btn.add_css_class("flat");
+        new_tab_btn.set_action_name(Some("win.new-tab"));
+        let tab_bar = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).css_classes(["tab-bar"]).visible(false).build();
+        tab_bar.append(&tab_scroll);
+        tab_bar.append(&new_tab_btn);
 
         // ---------------- find bar
         let search_entry = gtk::SearchEntry::builder().placeholder_text("Find in document").width_chars(30).build();
@@ -217,22 +273,10 @@ impl Window {
         sidebar.set_visible(settings.sidebar);
         sidebar_btn.set_active(settings.sidebar);
 
-        // ---------------- canvas + overlays
-        let view = PdfView::default();
-        let sw = gtk::ScrolledWindow::builder().child(&view).hexpand(true).vexpand(true).kinetic_scrolling(false).build();
-        // GTK4's `kinetic-scrolling` property only disables touchscreen
-        // deceleration, not touchpad kinetic scrolling. Disable ScrolledWindow's
-        // own scroll controllers so GTK never runs a hidden kinetic animation
-        // that overwrites our scroll offset during zoom; `PdfView` owns all
-        // scroll input and momentum.
-        for c in sw.observe_controllers().into_iter().flatten() {
-            if let Ok(sc) = c.downcast::<gtk::EventControllerScroll>() {
-                sc.set_propagation_phase(gtk::PropagationPhase::None);
-                sc.set_flags(gtk::EventControllerScrollFlags::NONE);
-            }
-        }
+        // ---------------- canvas stack + overlays
+        let tab_stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&sw));
+        overlay.set_child(Some(&tab_stack));
 
         let empty = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
         let icon = gtk::Image::from_icon_name("x-office-document-symbolic");
@@ -310,8 +354,11 @@ impl Window {
         right.append(&search_bar);
         right.append(&overlay);
         right.append(&tts_bar);
-        let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&sidebar).end_child(&right).resize_start_child(false).shrink_start_child(false).position(260).build();
-        win.set_child(Some(&paned));
+        let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&sidebar).end_child(&right).resize_start_child(false).shrink_start_child(false).position(260).vexpand(true).build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&tab_bar);
+        root.append(&paned);
+        win.set_child(Some(&root));
 
         let ctx_model = gio::Menu::new();
         let c1 = gio::Menu::new();
@@ -327,15 +374,17 @@ impl Window {
         c3.append(Some("Bookmark This Spot"), Some("win.bookmark-here"));
         ctx_model.append_section(None, &c3);
         let ctx_menu = gtk::PopoverMenu::from_model(Some(&ctx_model));
-        ctx_menu.set_parent(&view);
         ctx_menu.set_has_arrow(false);
         ctx_menu.set_halign(gtk::Align::Start);
 
-        let tts = Tts::new(&view, settings.voice.clone(), settings.rate, settings.follow, settings.skip_margins);
+        let dummy_view = PdfView::default();
+        let tts = Tts::new(&dummy_view, settings.voice.clone(), settings.rate, settings.follow, settings.skip_margins);
 
         let this = Rc::new(Self {
             win,
-            view,
+            tab_bar,
+            tab_strip,
+            tab_stack,
             title,
             page_entry,
             page_total,
@@ -362,10 +411,11 @@ impl Window {
             follow_btn,
             ctx_menu,
             tts,
-            st: RefCell::new(WinSt::default()),
+            st: RefCell::new(WinSt { dark: settings.dark, ..Default::default() }),
         });
         this.setup_actions(app);
         this.connect_signals(&voice_dd, &rate_spin);
+        this.new_tab();
         this.apply_dark(settings.dark);
         this.update_doc_actions();
         // The GTK window owns its controller; released again on close.
@@ -431,16 +481,12 @@ impl Window {
         self.st.borrow_mut().toast_timer = Some(id);
     }
 
-    fn has_doc(&self) -> bool {
-        self.st.borrow().key.is_some()
-    }
-
     fn update_doc_actions(&self) {
         let has = self.has_doc();
         for a in ["zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find", "prev-page", "next-page", "goto-page", "tts-toggle"] {
             self.set_enabled(a, has);
         }
-        let sel = self.view.selection().is_some();
+        let sel = self.active_view().selection().is_some();
         for a in ["copy", "highlight"] {
             self.set_enabled(a, sel);
         }
@@ -450,7 +496,14 @@ impl Window {
         if let Some(s) = gtk::Settings::default() {
             s.set_gtk_application_prefer_dark_theme(dark);
         }
-        self.view.set_dark(dark);
+        let views: Vec<PdfView> = {
+            let mut st = self.st.borrow_mut();
+            st.dark = dark;
+            st.tabs.iter().map(|t| t.view.clone()).collect()
+        };
+        for v in views {
+            v.set_dark(dark);
+        }
     }
 
     // ------------------------------------------------------------ actions
@@ -458,16 +511,31 @@ impl Window {
     fn setup_actions(self: &Rc<Self>, app: &gtk::Application) {
         let s = store::settings();
         self.action("open", |t| t.open_dialog());
+        self.action("new-tab", |t| {
+            t.new_tab();
+        });
+        self.action("close-tab", |t| t.close_tab(t.active_tab_id()));
+        self.action("next-tab", |t| t.switch_tab_rel(1));
+        self.action("prev-tab", |t| t.switch_tab_rel(-1));
+        for i in 0..9usize {
+            let name = format!("tab-{}", i + 1);
+            self.action(&name, move |t| t.switch_tab_index(i));
+        }
         self.action("cancel-load", |t| t.cancel_loading());
-        self.action("close", |t| t.win.close());
-        self.action("zoom-in", |t| t.view.zoom_step(true));
-        self.action("zoom-out", |t| t.view.zoom_step(false));
-        self.action("zoom-in-fine", |t| t.view.zoom_fine(true));
-        self.action("zoom-out-fine", |t| t.view.zoom_fine(false));
-        self.action("zoom-fit", |t| t.view.set_fit_width());
-        self.action("zoom-reset", |t| t.view.zoom_to(DPI_SCALE, None, false));
-        self.action("prev-page", |t| t.view.scroll_to_page(t.view.current_page() - 1, None, true));
-        self.action("next-page", |t| t.view.scroll_to_page(t.view.current_page() + 1, None, true));
+        self.action("zoom-in", |t| t.active_view().zoom_step(true));
+        self.action("zoom-out", |t| t.active_view().zoom_step(false));
+        self.action("zoom-in-fine", |t| t.active_view().zoom_fine(true));
+        self.action("zoom-out-fine", |t| t.active_view().zoom_fine(false));
+        self.action("zoom-fit", |t| t.active_view().set_fit_width());
+        self.action("zoom-reset", |t| t.active_view().zoom_to(DPI_SCALE, None, false));
+        self.action("prev-page", |t| {
+            let v = t.active_view();
+            v.scroll_to_page(v.current_page() - 1, None, true);
+        });
+        self.action("next-page", |t| {
+            let v = t.active_view();
+            v.scroll_to_page(v.current_page() + 1, None, true);
+        });
         self.action("goto-page", |t| {
             t.page_entry.grab_focus();
         });
@@ -490,7 +558,7 @@ impl Window {
         self.action("find", |t| {
             t.search_bar.set_search_mode(true);
             t.search_entry.grab_focus();
-            if let Some((_, _, text)) = t.view.selection() {
+            if let Some((_, _, text)) = t.active_view().selection() {
                 let text = text.trim();
                 if !text.is_empty() && text.len() < 100 {
                     t.search_entry.set_text(text);
@@ -502,40 +570,46 @@ impl Window {
         self.action("copy", |t| {
             // Let text entries keep their own Ctrl+C.
             if let Some(f) = gtk::prelude::GtkWindowExt::focus(&t.win)
-                && f.is::<gtk::Text>() {
-                    let _ = f.activate_action("clipboard.copy", None);
-                    return;
-                }
-            if let Some((_, _, text)) = t.view.selection() {
+                && f.is::<gtk::Text>()
+            {
+                let _ = f.activate_action("clipboard.copy", None);
+                return;
+            }
+            if let Some((_, _, text)) = t.active_view().selection() {
                 t.win.clipboard().set_text(&text);
                 t.toast("Copied");
             }
         });
         self.action("highlight", |t| t.add_highlight());
         self.action("remove-highlight", |t| {
-            if let Some(i) = t.st.borrow_mut().ctx_hl.take() {
+            let hl = t.st.borrow_mut().active_mut().and_then(|tab| tab.ctx_hl.take());
+            if let Some(i) = hl {
                 t.remove_highlight(i);
             }
         });
         self.action("web-search", |t| t.web_search());
         self.action("bookmark-add", |t| {
-            let (p, _, y) = t.view.top_point();
+            let (p, _, y) = t.active_view().top_point();
             t.add_bookmark(p, y);
         });
         self.action("bookmark-here", |t| {
-            let ctx = t.st.borrow().ctx;
+            let ctx = t.st.borrow().active().and_then(|tab| tab.ctx);
             if let Some((p, _, y)) = ctx {
                 t.add_bookmark(p, (y - 10.0).max(0.0));
             }
         });
         self.action("tts-toggle", |t| t.tts_toggle());
-        self.action("tts-stop", |t| t.tts.stop());
+        self.action("tts-stop", |t| {
+            t.tts.stop();
+            t.st.borrow_mut().tts_tab = None;
+        });
         self.action("tts-next", |t| t.tts.skip(1));
         self.action("tts-prev", |t| t.tts.skip(-1));
         self.action("tts-here", |t| {
-            let ctx = t.st.borrow().ctx;
+            let ctx = t.st.borrow().active().and_then(|tab| tab.ctx);
             if let Some((p, x, y)) = ctx {
                 t.tts_btn.set_active(true);
+                t.st.borrow_mut().tts_tab = Some(t.active_tab_id());
                 t.tts.start_at(p, x, y);
             }
         });
@@ -565,7 +639,19 @@ impl Window {
 
         let accels: &[(&str, &[&str])] = &[
             ("win.open", &["<Ctrl>o"]),
-            ("win.close", &["<Ctrl>w"]),
+            ("win.new-tab", &["<Ctrl>t"]),
+            ("win.close-tab", &["<Ctrl>w"]),
+            ("win.next-tab", &["<Ctrl>Page_Down"]),
+            ("win.prev-tab", &["<Ctrl>Page_Up"]),
+            ("win.tab-1", &["<Ctrl>1"]),
+            ("win.tab-2", &["<Ctrl>2"]),
+            ("win.tab-3", &["<Ctrl>3"]),
+            ("win.tab-4", &["<Ctrl>4"]),
+            ("win.tab-5", &["<Ctrl>5"]),
+            ("win.tab-6", &["<Ctrl>6"]),
+            ("win.tab-7", &["<Ctrl>7"]),
+            ("win.tab-8", &["<Ctrl>8"]),
+            ("win.tab-9", &["<Ctrl>9"]),
             ("win.find", &["<Ctrl>f", "slash"]),
             ("win.find-next", &["<Ctrl>g", "F3"]),
             ("win.find-prev", &["<Ctrl><Shift>g", "<Shift>F3"]),
@@ -574,7 +660,7 @@ impl Window {
             ("win.zoom-out", &["<Ctrl>minus", "minus"]),
             ("win.zoom-out-fine", &["<Ctrl>KP_Subtract"]),
             ("win.zoom-fit", &["<Ctrl>0"]),
-            ("win.zoom-reset", &["<Ctrl>1"]),
+            ("win.zoom-reset", &["<Ctrl><Alt>0"]),
             ("win.sidebar", &["F9"]),
             ("win.dark", &["<Ctrl>i"]),
             ("win.bookmark-add", &["<Ctrl>d"]),
@@ -601,49 +687,14 @@ impl Window {
             }
         });
 
-        // View callbacks.
-        {
-            let mut cb = self.view.callbacks();
-            let w = self.weak();
-            cb.page_changed = Some(Rc::new(move |p| {
-                if let Some(t) = w.upgrade()
-                    && !t.page_entry.has_focus() {
-                        t.page_entry.set_text(&(p + 1).to_string());
-                    }
-            }));
-            let w = self.weak();
-            cb.zoom_changed = Some(Rc::new(move |z| {
-                if let Some(t) = w.upgrade() {
-                    t.zoom_btn.set_label(&format!("{:.0}%", z / DPI_SCALE * 100.0));
-                }
-            }));
-            let w = self.weak();
-            cb.selection_changed = Some(Rc::new(move |_| {
-                if let Some(t) = w.upgrade() {
-                    t.update_doc_actions();
-                }
-            }));
-            let w = self.weak();
-            cb.open_uri = Some(Rc::new(move |u| {
-                if let Some(t) = w.upgrade() {
-                    gtk::UriLauncher::new(&u).launch(Some(&t.win), gio::Cancellable::NONE, |_| {});
-                }
-            }));
-            let w = self.weak();
-            cb.context_menu = Some(Rc::new(move |x, y| {
-                if let Some(t) = w.upgrade() {
-                    t.show_context_menu(x, y);
-                }
-            }));
-        }
-
         let w = self.weak();
         self.page_entry.connect_activate(move |e| {
             let Some(t) = w.upgrade() else { return };
+            let view = t.active_view();
             if let Ok(n) = e.text().trim().parse::<i32>() {
-                t.view.scroll_to_page(n - 1, None, false);
+                view.scroll_to_page(n - 1, None, false);
             }
-            t.view.grab_focus();
+            view.grab_focus();
         });
 
         // Find.
@@ -689,7 +740,7 @@ impl Window {
             let Some(t) = w.upgrade() else { return };
             if !b.is_search_mode() {
                 t.clear_search();
-                t.view.grab_focus();
+                t.active_view().grab_focus();
             } else if !t.search_entry.text().is_empty() {
                 t.start_search();
             }
@@ -699,26 +750,26 @@ impl Window {
         let w = self.weak();
         self.outline_list.connect_row_activated(move |_, row| {
             let Some(t) = w.upgrade() else { return };
-            let d = t.st.borrow().outline.get(row.index() as usize).copied().flatten();
+            let d = t.st.borrow().active().and_then(|tab| tab.outline.get(row.index() as usize).copied().flatten());
             if let Some(d) = d {
-                t.view.goto_dest(d);
+                t.active_view().goto_dest(d);
             }
         });
         let w = self.weak();
         self.bm_list.connect_row_activated(move |_, row| {
             let Some(t) = w.upgrade() else { return };
-            let Some(key) = t.st.borrow().key.clone() else { return };
+            let Some(key) = t.st.borrow().active().and_then(|tab| tab.key.clone()) else { return };
             if let Some(b) = store::doc(&key).bookmarks.get(row.index() as usize) {
-                t.view.scroll_to_page(b.page, Some(b.y + 20.0), false);
+                t.active_view().scroll_to_page(b.page, Some(b.y + 20.0), false);
             }
         });
         let w = self.weak();
         self.hl_list.connect_row_activated(move |_, row| {
             let Some(t) = w.upgrade() else { return };
-            let Some(key) = t.st.borrow().key.clone() else { return };
+            let Some(key) = t.st.borrow().active().and_then(|tab| tab.key.clone()) else { return };
             if let Some(h) = store::doc(&key).highlights.get(row.index() as usize) {
                 let y = h.rects.first().map(|r| r[1]).unwrap_or(0.0);
-                t.view.scroll_to_page(h.page, Some(y), false);
+                t.active_view().scroll_to_page(h.page, Some(y), false);
             }
         });
 
@@ -727,7 +778,10 @@ impl Window {
         self.tts.connect_status(move |s| {
             let Some(t) = w.upgrade() else { return };
             let (icon, text) = match &s {
-                Status::Idle => ("media-playback-start-symbolic", String::new()),
+                Status::Idle => {
+                    t.st.borrow_mut().tts_tab = None;
+                    ("media-playback-start-symbolic", String::new())
+                }
                 Status::Buffering => ("media-playback-pause-symbolic", "Buffering…".into()),
                 Status::Playing(p) => ("media-playback-pause-symbolic", format!("Reading page {}", p + 1)),
                 Status::Paused => ("media-playback-start-symbolic", "Paused".into()),
@@ -755,7 +809,7 @@ impl Window {
             store::update_settings(|s| s.rate = r);
         });
 
-        // Drag & drop a file onto the window.
+        // Drag & drop a file onto the window (opens in a new tab unless already open).
         let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
         let w = self.weak();
         drop.connect_drop(move |_, v, _, _| {
@@ -765,7 +819,27 @@ impl Window {
         });
         self.win.add_controller(drop);
 
-        // Escape clears selection.
+        // Capture-phase Ctrl+Tab / Ctrl+Shift+Tab before GTK focus traversal steals them.
+        let tab_keys = gtk::EventControllerKey::new();
+        tab_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = self.weak();
+        tab_keys.connect_key_pressed(move |_, k, _, m| {
+            let Some(t) = w.upgrade() else { return glib::Propagation::Proceed };
+            if m.contains(gdk::ModifierType::CONTROL_MASK) {
+                if k == gdk::Key::ISO_Left_Tab || (k == gdk::Key::Tab && m.contains(gdk::ModifierType::SHIFT_MASK)) {
+                    t.switch_tab_rel(-1);
+                    return glib::Propagation::Stop;
+                }
+                if k == gdk::Key::Tab {
+                    t.switch_tab_rel(1);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        self.win.add_controller(tab_keys);
+
+        // Escape clears selection / exits fullscreen.
         let keys = gtk::EventControllerKey::new();
         let w = self.weak();
         keys.connect_key_pressed(move |_, k, _, _| {
@@ -774,7 +848,7 @@ impl Window {
                 if t.win.is_fullscreen() {
                     t.win.unfullscreen();
                 }
-                t.view.clear_selection();
+                t.active_view().clear_selection();
             }
             glib::Propagation::Proceed
         });
@@ -783,13 +857,12 @@ impl Window {
         let w = self.weak();
         self.win.connect_close_request(move |_| {
             if let Some(t) = w.upgrade() {
-                t.save_position();
                 t.tts.stop();
-                t.cancel_loading();
-                t.view.shutdown();
-                if let Some(c) = t.st.borrow_mut().search.cancel.take() {
-                    c.store(true, Ordering::Relaxed);
+                t.ctx_menu.popdown();
+                if t.ctx_menu.parent().is_some() {
+                    t.ctx_menu.unparent();
                 }
+                t.shutdown_all_tabs();
                 store::save_now();
                 let _ = unsafe { t.win.steal_data::<Rc<Window>>("pdfv-ctrl") };
             }
@@ -808,13 +881,15 @@ impl Window {
             self.tts.toggle_pause();
             return;
         }
-        let (p, x, y) = match self.view.selection() {
+        let view = self.active_view();
+        let (p, x, y) = match view.selection() {
             Some((p, rects, _)) => {
                 let r = rects.first().copied().unwrap_or_default();
                 (p, r.x1, r.y1 + 1.0)
             }
-            None => self.view.top_point(),
+            None => view.top_point(),
         };
+        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
         self.tts.start_at(p, x, y);
     }
 
@@ -823,6 +898,9 @@ impl Window {
     fn show_shortcuts(&self) {
         let rows = [
             ("Ctrl+O", "Open document"),
+            ("Ctrl+T / Ctrl+W", "New tab / close tab"),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+            ("Ctrl+1..9", "Switch to tab 1–9"),
             ("Ctrl+F  /  /", "Find"),
             ("Enter / Shift+Enter, F3", "Next / previous match"),
             ("Ctrl+E", "Search selection on the web"),
@@ -830,7 +908,7 @@ impl Window {
             ("Ctrl+H", "Highlight selection"),
             ("Ctrl+D", "Bookmark current position"),
             ("Ctrl + wheel, pinch, Ctrl +/-", "Zoom"),
-            ("Ctrl+0 / Ctrl+1", "Fit width / actual size"),
+            ("Ctrl+0 / Ctrl+Alt+0", "Fit width / actual size"),
             ("F9", "Toggle sidebar"),
             ("Ctrl+I", "Dark mode"),
             ("F5 / Shift+F5", "Read aloud: play-pause / stop"),

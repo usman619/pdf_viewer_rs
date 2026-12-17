@@ -24,9 +24,9 @@ fn main() -> glib::ExitCode {
         window::Window::new(app).win.present();
     });
     app.connect_open(|app, files, _| {
+        let w = window::Window::existing(app).unwrap_or_else(|| window::Window::new(app));
+        w.win.present();
         for f in files {
-            let w = window::Window::new(app);
-            w.win.present();
             w.open(f.clone());
         }
     });

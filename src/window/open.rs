@@ -22,37 +22,72 @@ impl Window {
     }
 
     pub(super) fn cancel_loading(&self) {
-        let mut st = self.st.borrow_mut();
-        if let Some(c) = st.load_cancel.take() {
-            c.cancel();
+        self.cancel_loading_for(self.active_tab_id());
+    }
+
+    pub(super) fn cancel_loading_for(&self, tab_id: u64) {
+        let (is_active, has_doc) = {
+            let mut st = self.st.borrow_mut();
+            let is_active = st.active_tab == tab_id;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            if let Some(c) = tab.load_cancel.take() {
+                c.cancel();
+            }
+            tab.load_gen += 1;
+            tab.loading_visible = false;
+            tab.loading_frac = None;
+            (is_active, tab.has_doc())
+        };
+        if is_active {
+            self.loading.set_visible(false);
+            self.empty.set_visible(!has_doc);
         }
-        st.load_gen += 1;
-        drop(st);
-        self.loading.set_visible(false);
-        self.empty.set_visible(!self.has_doc());
     }
 
     /// Open any gio::File (local path, file:// or gvfs URI like google-drive://).
-    /// All I/O happens off the UI thread; slow mounts are cached locally.
+    /// Opens in a new tab unless the active tab is empty or the document is already open.
     pub fn open(self: &Rc<Self>, file: gio::File) {
-        self.cancel_loading();
+        self.open_in_tab(file);
+    }
+
+    /// All I/O happens off the UI thread; slow mounts are cached locally.
+    pub(super) fn open_in_specific_tab(self: &Rc<Self>, tab_id: u64, file: gio::File) {
+        self.cancel_loading_for(tab_id);
         let handle = loader::start(file.uri().to_string());
         let key = file.uri().to_string();
-        let generation = {
+        let (generation, is_active) = {
             let mut st = self.st.borrow_mut();
-            st.load_gen += 1;
-            st.load_cancel = Some(handle.cancellable.clone());
-            st.load_gen
+            let is_active = st.active_tab == tab_id;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            tab.load_gen += 1;
+            tab.load_cancel = Some(handle.cancellable.clone());
+            tab.loading_text = "Opening…".into();
+            tab.loading_frac = None;
+            (tab.load_gen, is_active)
         };
-        self.empty.set_visible(false);
-        self.loading_label.set_text("Opening…");
-        self.loading_bar.set_visible(false);
+        if is_active {
+            self.empty.set_visible(false);
+            self.loading_label.set_text("Opening…");
+            self.loading_bar.set_visible(false);
+        }
         // Only show the overlay if opening takes a noticeable time.
         let w = self.weak();
         glib::timeout_add_local_once(Duration::from_millis(150), move || {
             if let Some(t) = w.upgrade() {
-                let st = t.st.borrow();
-                if st.load_gen == generation && st.load_cancel.is_some() {
+                let show = {
+                    let mut st = t.st.borrow_mut();
+                    let is_active = st.active_tab == tab_id;
+                    if let Some(tab) = st.tab_mut(tab_id)
+                        && tab.load_gen == generation
+                        && tab.load_cancel.is_some()
+                    {
+                        tab.loading_visible = true;
+                        is_active
+                    } else {
+                        false
+                    }
+                };
+                if show {
                     t.loading.set_visible(true);
                 }
             }
@@ -62,32 +97,65 @@ impl Window {
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
                 let Some(t) = w.upgrade() else { return };
-                if t.st.borrow().load_gen != generation {
+                let (valid, is_active) = {
+                    let st = t.st.borrow();
+                    let valid = st.tab(tab_id).is_some_and(|tab| tab.load_gen == generation);
+                    (valid, st.active_tab == tab_id)
+                };
+                if !valid {
                     return;
                 }
                 match msg {
-                    LoadMsg::Status(s) => t.loading_label.set_text(&s),
+                    LoadMsg::Status(s) => {
+                        if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
+                            tab.loading_text = s.clone();
+                        }
+                        if is_active {
+                            t.loading_label.set_text(&s);
+                        }
+                    }
                     LoadMsg::Progress { done, total } => {
-                        t.loading_bar.set_visible(true);
                         let mb = |b: u64| b as f64 / 1048576.0;
-                        if total > 0 {
-                            t.loading_bar.set_fraction(done as f64 / total as f64);
-                            t.loading_bar.set_text(Some(&format!("{:.1} / {:.1} MB", mb(done), mb(total))));
-                        } else {
-                            t.loading_bar.pulse();
-                            t.loading_bar.set_text(Some(&format!("{:.1} MB", mb(done))));
+                        let frac = (total > 0).then(|| done as f64 / total as f64);
+                        if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
+                            tab.loading_frac = frac;
+                        }
+                        if is_active {
+                            t.loading_bar.set_visible(true);
+                            if let Some(f) = frac {
+                                t.loading_bar.set_fraction(f);
+                                t.loading_bar.set_text(Some(&format!("{:.1} / {:.1} MB", mb(done), mb(total))));
+                            } else {
+                                t.loading_bar.pulse();
+                                t.loading_bar.set_text(Some(&format!("{:.1} MB", mb(done))));
+                            }
                         }
                     }
                     LoadMsg::Ready { local, name } => {
-                        t.st.borrow_mut().load_cancel = None;
-                        t.loading.set_visible(false);
-                        t.finish_open(local, name, key.clone(), None);
+                        if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
+                            tab.load_cancel = None;
+                            tab.loading_visible = false;
+                            tab.loading_frac = None;
+                        }
+                        if is_active {
+                            t.loading.set_visible(false);
+                        }
+                        t.finish_open(tab_id, local, name, key.clone(), None);
                         return;
                     }
                     LoadMsg::Failed(e) => {
-                        t.st.borrow_mut().load_cancel = None;
-                        t.loading.set_visible(false);
-                        t.empty.set_visible(!t.has_doc());
+                        let has_doc = {
+                            let mut st = t.st.borrow_mut();
+                            let Some(tab) = st.tab_mut(tab_id) else { return };
+                            tab.load_cancel = None;
+                            tab.loading_visible = false;
+                            tab.loading_frac = None;
+                            tab.has_doc()
+                        };
+                        if is_active {
+                            t.loading.set_visible(false);
+                            t.empty.set_visible(!has_doc);
+                        }
                         if e != "Cancelled" {
                             t.toast(&e);
                         }
@@ -98,7 +166,7 @@ impl Window {
         });
     }
 
-    pub(super) fn finish_open(self: &Rc<Self>, local: PathBuf, name: String, key: String, password: Option<String>) {
+    pub(super) fn finish_open(self: &Rc<Self>, tab_id: u64, local: PathBuf, name: String, key: String, password: Option<String>) {
         let Ok(uri) = glib::filename_to_uri(&local, None) else { return };
         let doc = match crate::render::open_doc(&uri, password.as_deref()) {
             Ok(d) => d,
@@ -106,7 +174,7 @@ impl Window {
                 let w = self.weak();
                 self.ask_password(password.is_some(), move |pw| {
                     if let Some(t) = w.upgrade() {
-                        t.finish_open(local.clone(), name.clone(), key.clone(), Some(pw));
+                        t.finish_open(tab_id, local.clone(), name.clone(), key.clone(), Some(pw));
                     }
                 });
                 return;
@@ -116,19 +184,29 @@ impl Window {
                 return;
             }
         };
-        self.save_position();
-        self.tts.set_document(Some(doc.clone()));
-        self.clear_search();
+        self.save_position_for(tab_id);
+        let (view, is_active) = {
+            let st = self.st.borrow();
+            let Some(tab) = st.tab(tab_id) else { return };
+            (tab.view.clone(), st.active_tab == tab_id)
+        };
+        if is_active {
+            self.tts.set_document(Some(doc.clone()));
+        }
+        self.clear_search_for(tab_id);
         let ds = store::doc(&key);
         let restore = (ds.last_opened > 0).then_some((ds.page, ds.frac));
-        self.view.load(uri.as_str(), password.clone(), doc.clone(), restore, ds.zoom);
+        view.load(uri.as_str(), password.clone(), doc.clone(), restore, ds.zoom);
+        if !is_active {
+            view.suspend_rendering();
+        }
         {
             let mut st = self.st.borrow_mut();
-            st.key = Some(key.clone());
-            st.local = Some(local);
-            st.password = password;
+            let Some(tab) = st.tab_mut(tab_id) else { return };
+            tab.key = Some(key.clone());
+            tab.local = Some(local);
+            tab.password = password;
         }
-        store::update_doc(&key, |d| d.last_opened = store::now());
         let doc_title = doc.title().map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
         // Drive files mounted via gvfs/FUSE are often named by their ID; prefer the PDF title.
         let looks_like_id = !name.contains('.') && !name.contains(' ') && name.len() >= 20;
@@ -136,19 +214,20 @@ impl Window {
             (Some(t), true) => t.clone(),
             _ => name,
         };
-        self.title.set_text(&name);
-        self.title.set_tooltip_text(doc_title.as_deref());
-        self.win.set_title(Some(&format!("{name} — PDF Viewer")));
-        self.page_total.set_text(&format!("/ {}", doc.n_pages()));
-        self.page_entry.set_text("1");
-        self.empty.set_visible(false);
-        self.build_outline(&doc);
-        self.refresh_bookmarks();
-        self.refresh_highlights();
-        self.update_doc_actions();
-        self.view.grab_focus();
-        if self.search_bar.is_search_mode() && !self.search_entry.text().is_empty() {
-            self.start_search();
+        store::update_doc(&key, |d| d.last_opened = store::now());
+        self.set_tab_title(tab_id, &name, doc_title.as_deref());
+        if is_active {
+            self.page_total.set_text(&format!("/ {}", doc.n_pages()));
+            self.page_entry.set_text("1");
+            self.empty.set_visible(false);
+            self.build_outline(&doc);
+            self.refresh_bookmarks();
+            self.refresh_highlights();
+            self.update_doc_actions();
+            view.grab_focus();
+            if self.search_bar.is_search_mode() && !self.search_entry.text().is_empty() {
+                self.start_search();
+            }
         }
     }
 
@@ -174,10 +253,15 @@ impl Window {
         dlg.present();
     }
 
-    pub(super) fn save_position(&self) {
-        let Some(key) = self.st.borrow().key.clone() else { return };
-        let (page, frac) = self.view.position();
-        let zoom = (!self.view.is_fit_width()).then(|| self.view.zoom());
+    pub(super) fn save_position_for(&self, tab_id: u64) {
+        let (key, view) = {
+            let st = self.st.borrow();
+            let Some(tab) = st.tab(tab_id) else { return };
+            let Some(key) = tab.key.clone() else { return };
+            (key, tab.view.clone())
+        };
+        let (page, frac) = view.position();
+        let zoom = (!view.is_fit_width()).then(|| view.zoom());
         store::update_doc(&key, |d| {
             d.page = page;
             d.frac = frac;
