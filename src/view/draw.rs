@@ -59,10 +59,14 @@ impl PdfView {
                 &grect(px - sx + rr.x1 * z, py - sy + rr.y1 * z, (rr.x2 - rr.x1) * z, (rr.y2 - rr.y1) * z),
             );
         };
-        let yellow = gdk::RGBA::new(1.0, 0.85, 0.0, if st.dark { 0.30 } else { 0.40 });
-        for (p, rs) in &st.highlights {
-            for r in rs {
-                fill(*p, r, &yellow);
+        for h in &st.highlights {
+            if !h.draw_overlay {
+                continue;
+            }
+            let (r, g, b, a) = h.color.rgba(st.dark);
+            let c = gdk::RGBA::new(r, g, b, a);
+            for rect in &h.rects {
+                fill(h.page, rect, &c);
             }
         }
         let hit = gdk::RGBA::new(1.0, 0.55, 0.0, 0.30);

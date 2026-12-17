@@ -1,6 +1,7 @@
 //! Persistent state: settings, per-document position, bookmarks, highlights.
 //! Stored as JSON in ~/.local/share/pdfv/state.json.
 
+use crate::highlights::HighlightColor;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ pub struct Settings {
     pub skip_margins: bool,
     /// `%s` is replaced by the URL-encoded selection.
     pub search_url: String,
+    pub highlight_color: HighlightColor,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             sidebar: false,
             skip_margins: true,
             search_url: "https://www.google.com/search?q=%s".into(),
+            highlight_color: HighlightColor::Yellow,
         }
     }
 }
@@ -47,6 +50,10 @@ pub struct Highlight {
     /// [x1, y1, x2, y2] in PDF points, top-left origin.
     pub rects: Vec<[f64; 4]>,
     pub text: String,
+    #[serde(default)]
+    pub color: HighlightColor,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -180,23 +187,40 @@ mod tests {
 
     #[test]
     fn old_or_partial_state_files_still_load() {
-        let s: Store = serde_json::from_str(r#"{"settings":{"dark":true},"docs":{"a":{"page":4}}}"#).unwrap();
+        let s: Store = serde_json::from_str(
+            r#"{"settings":{"dark":true},"docs":{"a":{"page":4,"highlights":[{"page":0,"rects":[[1,2,3,4]],"text":"hi"}]}}}"#,
+        )
+        .unwrap();
         assert!(s.settings.dark);
         assert_eq!(s.settings.voice, "en-US-AriaNeural"); // default filled in
         assert!(s.settings.skip_margins);
+        assert_eq!(s.settings.highlight_color, HighlightColor::Yellow);
         assert_eq!(s.docs["a"].page, 4);
         assert!(s.docs["a"].bookmarks.is_empty());
+        assert_eq!(s.docs["a"].highlights.len(), 1);
+        assert_eq!(s.docs["a"].highlights[0].color, HighlightColor::Yellow);
+        assert_eq!(s.docs["a"].highlights[0].note, "");
     }
 
     #[test]
     fn roundtrips_user_data() {
         let mut s = Store::default();
+        s.settings.highlight_color = HighlightColor::Pink;
         let d = s.docs.entry("k".into()).or_default();
         d.bookmarks.push(Bookmark { page: 2, y: 10.5, label: "x".into() });
-        d.highlights.push(Highlight { page: 1, rects: vec![[1.0, 2.0, 3.0, 4.0]], text: "t".into() });
+        d.highlights.push(Highlight {
+            page: 1,
+            rects: vec![[1.0, 2.0, 3.0, 4.0]],
+            text: "t".into(),
+            color: HighlightColor::Blue,
+            note: "important".into(),
+        });
         let back: Store = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back.settings.highlight_color, HighlightColor::Pink);
         assert_eq!(back.docs["k"].bookmarks[0].label, "x");
         assert_eq!(back.docs["k"].highlights[0].rects[0], [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(back.docs["k"].highlights[0].color, HighlightColor::Blue);
+        assert_eq!(back.docs["k"].highlights[0].note, "important");
     }
 
     #[test]

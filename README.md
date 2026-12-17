@@ -15,8 +15,13 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
 - **Find** (Ctrl+F): runs on a background thread starting at the current page, with case, whole-word,
   and **regular expression** (`.*`) options, Enter / Shift+Enter to move between matches, and a clickable
   **Search Results** list in the sidebar with page numbers and context snippets.
-- **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights**, Ctrl+E **searches the web**.
-  Right-click for the context menu. Links in the PDF are clickable.
+- **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights** (in Yellow, Green, Blue, Pink, or Orange —
+  pick the color from the sidebar or context menu, change colors and attach notes to existing highlights),
+  Ctrl+E **searches the web**. Right-click for the context menu. Links in the PDF are clickable.
+- **Standard PDF highlight annotations**: existing highlight annotations (with their colors and notes) are read
+  from opened PDFs into the sidebar without duplicating ones `pdfv` created, and **Save Copy with Highlights…**
+  (Ctrl+Shift+S) writes a copy containing your highlights as standard PDF annotations visible in other viewers
+  (Evince, Okular, Acrobat) without overwriting the original file.
 - **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position and zoom are remembered per document
   in `~/.local/share/pdfv/state.json`.
 - **Dark mode** (Ctrl+I): dark UI, and pages are inverted with hue rotation so images and colored
@@ -71,11 +76,13 @@ Source layout (`src/`):
 - `main.rs` – application entry.
 - `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `recent.rs`
   (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
-  highlights, context menu), `search.rs` (find), `results.rs` (regex matching & sidebar results list).
+  highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `search.rs` (find),
+  `results.rs` (regex matching & sidebar results list).
 - `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
   animation), `draw.rs`, `input.rs` (pointer, touch, keyboard).
 - `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
   `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing), `offline.rs` (piper / espeak-ng fallback
   & approximate cue synthesis); `audio.rs` is the gapless audio output (MP3 + WAV decoding).
-- `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `store.rs` (settings, bookmarks,
-  highlights), `pdf.rs` / `render.rs` (poppler helpers and render pool).
+- `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `highlights.rs` (highlight colors,
+  coordinate math, deduplication), `store.rs` (settings, bookmarks, highlights), `pdf.rs` / `render.rs`
+  (poppler helpers and render pool).

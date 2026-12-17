@@ -200,12 +200,17 @@ impl Window {
         if !is_active {
             view.suspend_rendering();
         }
+        let pdf_highlights = pdf::document_highlights(&doc);
+        let merged = crate::highlights::merge_highlights(&ds.highlights, &pdf_highlights);
+        view.set_highlights(merged.iter().map(|e| e.to_view()).collect());
         {
             let mut st = self.st.borrow_mut();
             let Some(tab) = st.tab_mut(tab_id) else { return };
             tab.key = Some(key.clone());
             tab.local = Some(local);
             tab.password = password;
+            tab.pdf_highlights = pdf_highlights;
+            tab.hl_entries = merged;
             tab.tts_prompted = false;
         }
         let doc_title = doc.title().map(|s| s.to_string()).filter(|s| !s.trim().is_empty());

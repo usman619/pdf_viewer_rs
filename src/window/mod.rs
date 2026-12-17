@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod highlights;
 mod open;
 mod recent;
 mod results;
@@ -137,6 +138,7 @@ pub fn load_css() {
     if let Some(d) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&d, &p, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+    highlights::load_highlight_css();
 }
 
 fn icon_btn(icon: &str, tip: &str) -> gtk::Button {
@@ -189,6 +191,7 @@ impl Window {
         m0.append_submenu(Some("Recent Documents"), &recent_menu);
         menu.append_section(None, &m0);
         let m1 = gio::Menu::new();
+        m1.append(Some("Save Copy with Highlights…"), Some("win.save-highlights"));
         m1.append(Some("Dark Mode"), Some("win.dark"));
         m1.append(Some("Fit Width"), Some("win.zoom-fit"));
         m1.append(Some("Actual Size"), Some("win.zoom-reset"));
@@ -290,7 +293,7 @@ impl Window {
         // Icon-only tabs (the title becomes the tooltip).
         stack.add_titled(&scrolled(&outline_list), Some("outline"), "Contents").set_icon_name("view-list-symbolic");
         stack.add_titled(&scrolled(&bm_list), Some("bookmarks"), "Bookmarks").set_icon_name("user-bookmarks-symbolic");
-        stack.add_titled(&scrolled(&hl_list), Some("highlights"), "Highlights").set_icon_name("document-edit-symbolic");
+        stack.add_titled(&highlights::build_highlights_pane(&hl_list), Some("highlights"), "Highlights").set_icon_name("document-edit-symbolic");
         stack.add_titled(&scrolled(&results_list), Some("results"), "Search Results").set_icon_name("system-search-symbolic");
         let switcher = gtk::StackSwitcher::builder().stack(&stack).halign(gtk::Align::Center).margin_top(6).margin_bottom(6).css_classes(["sidebar-switcher"]).build();
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -401,9 +404,12 @@ impl Window {
         let c1 = gio::Menu::new();
         c1.append(Some("Copy"), Some("win.copy"));
         c1.append(Some("Highlight"), Some("win.highlight"));
+        c1.append_submenu(Some("Highlight Color"), &highlights::color_submenu("win.highlight-color"));
         c1.append(Some("Search the Web"), Some("win.web-search"));
         ctx_model.append_section(None, &c1);
         let c2 = gio::Menu::new();
+        c2.append(Some("Edit Highlight Note…"), Some("win.edit-highlight-note"));
+        c2.append_submenu(Some("Change Highlight Color"), &highlights::color_submenu("win.recolor-highlight"));
         c2.append(Some("Remove Highlight"), Some("win.remove-highlight"));
         ctx_model.append_section(None, &c2);
         let c3 = gio::Menu::new();
@@ -528,7 +534,7 @@ impl Window {
 
     fn update_doc_actions(&self) {
         let has = self.has_doc();
-        for a in ["zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find", "prev-page", "next-page", "goto-page", "tts-toggle"] {
+        for a in ["zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find", "prev-page", "next-page", "goto-page", "tts-toggle", "save-highlights"] {
             self.set_enabled(a, has);
         }
         let sel = self.active_view().selection().is_some();
@@ -641,9 +647,12 @@ impl Window {
             }
         });
         self.action("highlight", |t| t.add_highlight());
+        self.setup_highlight_actions(s.highlight_color);
         self.action("remove-highlight", |t| {
-            let hl = t.st.borrow_mut().active_mut().and_then(|tab| tab.ctx_hl.take());
-            if let Some(i) = hl {
+            if let Some(i) = t.ctx_store_highlight() {
+                if let Some(tab) = t.st.borrow_mut().active_mut() {
+                    tab.ctx_hl = None;
+                }
                 t.remove_highlight(i);
             }
         });
@@ -728,6 +737,7 @@ impl Window {
             ("win.bookmark-add", &["<Ctrl>d"]),
             ("win.copy", &["<Ctrl>c"]),
             ("win.highlight", &["<Ctrl>h"]),
+            ("win.save-highlights", &["<Ctrl><Shift>s"]),
             ("win.web-search", &["<Ctrl>e"]),
             ("win.tts-toggle", &["F5"]),
             ("win.tts-selection", &["<Ctrl>F5"]),
@@ -839,10 +849,12 @@ impl Window {
         let w = self.weak();
         self.hl_list.connect_row_activated(move |_, row| {
             let Some(t) = w.upgrade() else { return };
-            let Some(key) = t.st.borrow().active().and_then(|tab| tab.key.clone()) else { return };
-            if let Some(h) = store::doc(&key).highlights.get(row.index() as usize) {
-                let y = h.rects.first().map(|r| r[1]).unwrap_or(0.0);
-                t.active_view().scroll_to_page(h.page, Some(y), false);
+            let target = t.st.borrow().active().and_then(|tab| tab.hl_entries.get(row.index() as usize)).map(|h| {
+                let y = h.rects.first().map(|r| r.y1).unwrap_or(0.0);
+                (h.page, y)
+            });
+            if let Some((page, y)) = target {
+                t.active_view().scroll_to_page(page, Some(y), false);
             }
         });
         let w = self.weak();
@@ -1055,6 +1067,7 @@ impl Window {
             ("Ctrl+E", "Search selection on the web"),
             ("Ctrl+C", "Copy selection"),
             ("Ctrl+H", "Highlight selection"),
+            ("Ctrl+Shift+S", "Save copy with highlights"),
             ("Ctrl+D", "Bookmark current position"),
             ("Ctrl + wheel, pinch, Ctrl +/-", "Zoom"),
             ("Ctrl+0 / Ctrl+Alt+0", "Fit width / actual size"),
