@@ -6,10 +6,34 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutMode {
+    #[default]
+    Continuous,
+    TwoPage,
+    SinglePage,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+    Sepia,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
     pub dark: bool,
+    pub theme: Option<Theme>,
+    pub layout: LayoutMode,
+    pub cover_page: bool,
+    pub brightness: f64,
+    pub contrast: f64,
     pub voice: String,
     pub rate: i32,
     pub follow: bool,
@@ -20,10 +44,22 @@ pub struct Settings {
     pub search_url: String,
 }
 
+impl Settings {
+    /// Selected theme, falling back to the legacy `dark` boolean for older state files.
+    pub fn theme_choice(&self) -> Theme {
+        self.theme.unwrap_or(if self.dark { Theme::Dark } else { Theme::Auto })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             dark: false,
+            theme: None,
+            layout: LayoutMode::Continuous,
+            cover_page: true,
+            brightness: 0.0,
+            contrast: 1.0,
             voice: "en-US-AriaNeural".into(),
             rate: 0,
             follow: true,
@@ -55,6 +91,8 @@ pub struct DocState {
     pub page: i32,
     pub frac: f64,
     pub zoom: Option<f64>,
+    pub rotation: u16,
+    pub crop_margins: bool,
     pub bookmarks: Vec<Bookmark>,
     pub highlights: Vec<Highlight>,
     pub last_opened: u64,
@@ -169,10 +207,38 @@ mod tests {
     fn old_or_partial_state_files_still_load() {
         let s: Store = serde_json::from_str(r#"{"settings":{"dark":true},"docs":{"a":{"page":4}}}"#).unwrap();
         assert!(s.settings.dark);
+        assert_eq!(s.settings.theme_choice(), Theme::Dark);
+        assert_eq!(s.settings.layout, LayoutMode::Continuous);
+        assert!(s.settings.cover_page);
+        assert_eq!(s.settings.brightness, 0.0);
+        assert_eq!(s.settings.contrast, 1.0);
         assert_eq!(s.settings.voice, "en-US-AriaNeural"); // default filled in
         assert!(s.settings.skip_margins);
         assert_eq!(s.docs["a"].page, 4);
+        assert_eq!(s.docs["a"].rotation, 0);
+        assert!(!s.docs["a"].crop_margins);
         assert!(s.docs["a"].bookmarks.is_empty());
+    }
+
+    #[test]
+    fn roundtrips_view_and_comfort_settings() {
+        let mut s = Store::default();
+        s.settings.theme = Some(Theme::Sepia);
+        s.settings.layout = LayoutMode::TwoPage;
+        s.settings.cover_page = false;
+        s.settings.brightness = -0.15;
+        s.settings.contrast = 1.25;
+        let d = s.docs.entry("k".into()).or_default();
+        d.rotation = 90;
+        d.crop_margins = true;
+        let back: Store = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back.settings.theme_choice(), Theme::Sepia);
+        assert_eq!(back.settings.layout, LayoutMode::TwoPage);
+        assert!(!back.settings.cover_page);
+        assert!((back.settings.brightness - (-0.15)).abs() < 1e-9);
+        assert!((back.settings.contrast - 1.25).abs() < 1e-9);
+        assert_eq!(back.docs["k"].rotation, 90);
+        assert!(back.docs["k"].crop_margins);
     }
 
     #[test]
