@@ -3,9 +3,9 @@
 
 use crate::loader::{self, LoadMsg};
 use crate::pdf::{self, RectF};
-use crate::store::{self, Bookmark, Highlight};
+use crate::store::{self, Bookmark, Highlight, LayoutMode, Theme};
 use crate::tts::{self, Status, Tts};
-use crate::view::{PdfView, DPI_SCALE};
+use crate::view::{EffectiveTheme, PdfView, DPI_SCALE};
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod comfort;
 mod highlights;
 mod open;
 mod recent;
@@ -21,6 +22,8 @@ mod results;
 mod search;
 mod sidebar;
 mod tabs;
+mod theme;
+mod thumbs;
 
 #[derive(Default)]
 struct Search {
@@ -42,7 +45,6 @@ struct WinSt {
     tabs: Vec<tabs::Tab>,
     active_tab: u64,
     next_tab_id: u64,
-    dark: bool,
     suppress_search: bool,
     tts_tab: Option<u64>,
     recent_uris: Vec<String>,
@@ -89,10 +91,13 @@ pub struct Window {
     regex_btn: gtk::ToggleButton,
     sidebar: gtk::Box,
     sidebar_btn: gtk::ToggleButton,
+    sidebar_stack: gtk::Stack,
     outline_list: gtk::ListBox,
     bm_list: gtk::ListBox,
     hl_list: gtk::ListBox,
     results_list: gtk::ListBox,
+    thumbs: Rc<thumbs::ThumbStrip>,
+    sys_theme: Rc<theme::SystemTheme>,
     loading: gtk::Box,
     loading_label: gtk::Label,
     loading_bar: gtk::ProgressBar,
@@ -115,13 +120,16 @@ pub struct Window {
 const CSS: &str = r#"
 pdfview { background-color: shade(@theme_bg_color, 0.90); }
 pdfview.dark { background-color: #161616; }
+pdfview.sepia { background-color: #d8ccb8; }
 .loading-card { padding: 18px 24px; border-radius: 12px; }
 .toast { padding: 8px 16px; border-radius: 99px; margin-bottom: 16px; }
 .sidebar-list { background: transparent; }
 .sidebar-list row { padding: 3px 6px; min-height: 0; }
 .sidebar-list label { font-size: 0.85em; }
 .sidebar-list .toc-top { font-weight: 600; }
-.sidebar-switcher button { min-height: 26px; padding: 2px 14px; }
+.sidebar-switcher button { min-height: 26px; padding: 2px 10px; }
+.thumb-page { background: white; box-shadow: 0 1px 3px alpha(black, 0.25); }
+.thumb-list row.thumb-current { background-color: alpha(@theme_selected_bg_color, 0.28); border-radius: 6px; }
 .empty-title { font-size: 20px; font-weight: bold; }
 .tts-bar { padding: 6px 10px; border-top: 1px solid alpha(currentColor, 0.15); }
 .page-entry { min-width: 0; }
@@ -166,6 +174,14 @@ impl Window {
         let open_btn = icon_btn("document-open-symbolic", "Open (Ctrl+O)");
         open_btn.set_action_name(Some("win.open"));
         let sidebar_btn = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic").tooltip_text("Sidebar (F9)").build();
+        let hist_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        hist_box.add_css_class("linked");
+        let back_btn = icon_btn("go-previous-symbolic", "Back (Alt+Left)");
+        back_btn.set_action_name(Some("win.nav-back"));
+        let fwd_btn = icon_btn("go-next-symbolic", "Forward (Alt+Right)");
+        fwd_btn.set_action_name(Some("win.nav-forward"));
+        hist_box.append(&back_btn);
+        hist_box.append(&fwd_btn);
         let prev_btn = icon_btn("go-up-symbolic", "Previous page");
         prev_btn.set_action_name(Some("win.prev-page"));
         let next_btn = icon_btn("go-down-symbolic", "Next page");
@@ -177,6 +193,7 @@ impl Window {
         page_box.append(&page_total);
         header.pack_start(&open_btn);
         header.pack_start(&sidebar_btn);
+        header.pack_start(&hist_box);
         header.pack_start(&prev_btn);
         header.pack_start(&next_btn);
         header.pack_start(&page_box);
@@ -192,7 +209,21 @@ impl Window {
         menu.append_section(None, &m0);
         let m1 = gio::Menu::new();
         m1.append(Some("Save Copy with Highlights…"), Some("win.save-highlights"));
-        m1.append(Some("Dark Mode"), Some("win.dark"));
+        let theme_menu = gio::Menu::new();
+        theme_menu.append(Some("Auto (System)"), Some("win.theme::auto"));
+        theme_menu.append(Some("Light"), Some("win.theme::light"));
+        theme_menu.append(Some("Sepia"), Some("win.theme::sepia"));
+        theme_menu.append(Some("Dark"), Some("win.theme::dark"));
+        m1.append_submenu(Some("Theme"), &theme_menu);
+        let layout_menu = gio::Menu::new();
+        layout_menu.append(Some("Continuous"), Some("win.layout::continuous"));
+        layout_menu.append(Some("Two-Page Spread"), Some("win.layout::twopage"));
+        layout_menu.append(Some("Single Page"), Some("win.layout::singlepage"));
+        layout_menu.append(Some("Cover Page Alone"), Some("win.cover-page"));
+        m1.append_submenu(Some("Page Layout"), &layout_menu);
+        m1.append(Some("Crop Blank Margins"), Some("win.crop-margins"));
+        m1.append(Some("Rotate Clockwise"), Some("win.rotate-cw"));
+        m1.append(Some("Rotate Counterclockwise"), Some("win.rotate-ccw"));
         m1.append(Some("Fit Width"), Some("win.zoom-fit"));
         m1.append(Some("Actual Size"), Some("win.zoom-reset"));
         m1.append(Some("Fullscreen"), Some("win.fullscreen"));
@@ -210,6 +241,14 @@ impl Window {
         menu.append_section(None, &m3);
         let menu_btn = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
         header.pack_end(&menu_btn);
+
+        let comfort_pop = comfort::ComfortPopover::new(settings.brightness, settings.contrast);
+        let comfort_btn = gtk::MenuButton::builder()
+            .icon_name("preferences-desktop-display-symbolic")
+            .popover(&comfort_pop.popover)
+            .tooltip_text("View & reading comfort")
+            .build();
+        header.pack_end(&comfort_btn);
 
         let tts_btn = gtk::ToggleButton::builder().icon_name("audio-speakers-symbolic").tooltip_text("Read aloud bar").build();
         header.pack_end(&tts_btn);
@@ -290,10 +329,12 @@ impl Window {
         let bm_list = mk_list();
         let hl_list = mk_list();
         let results_list = mk_list();
+        let thumbs = thumbs::ThumbStrip::new();
         // Icon-only tabs (the title becomes the tooltip).
         stack.add_titled(&scrolled(&outline_list), Some("outline"), "Contents").set_icon_name("view-list-symbolic");
         stack.add_titled(&scrolled(&bm_list), Some("bookmarks"), "Bookmarks").set_icon_name("user-bookmarks-symbolic");
         stack.add_titled(&highlights::build_highlights_pane(&hl_list), Some("highlights"), "Highlights").set_icon_name("document-edit-symbolic");
+        stack.add_titled(&thumbs.widget, Some("thumbs"), "Pages").set_icon_name("view-grid-symbolic");
         stack.add_titled(&scrolled(&results_list), Some("results"), "Search Results").set_icon_name("system-search-symbolic");
         let switcher = gtk::StackSwitcher::builder().stack(&stack).halign(gtk::Align::Center).margin_top(6).margin_bottom(6).css_classes(["sidebar-switcher"]).build();
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -423,6 +464,7 @@ impl Window {
 
         let dummy_view = PdfView::default();
         let tts = Tts::new(&dummy_view, settings.voice.clone(), settings.rate, settings.follow, settings.skip_margins);
+        let sys_theme = theme::SystemTheme::new();
 
         let this = Rc::new(Self {
             win,
@@ -441,10 +483,13 @@ impl Window {
             regex_btn,
             sidebar,
             sidebar_btn,
+            sidebar_stack: stack,
             outline_list,
             bm_list,
             hl_list,
             results_list,
+            thumbs,
+            sys_theme,
             loading,
             loading_label,
             loading_bar,
@@ -461,13 +506,13 @@ impl Window {
             follow_btn,
             ctx_menu,
             tts,
-            st: RefCell::new(WinSt { dark: settings.dark, ..Default::default() }),
+            st: RefCell::new(WinSt::default()),
         });
         this.setup_actions(app);
-        this.connect_signals(&voice_dd, &rate_spin);
+        this.connect_signals(&voice_dd, &rate_spin, &comfort_pop);
         this.new_tab();
         this.refresh_recent();
-        this.apply_dark(settings.dark);
+        this.apply_theme();
         this.update_doc_actions();
         // The GTK window owns its controller; released again on close.
         unsafe { this.win.set_data("pdfv-ctrl", this.clone()) };
@@ -534,26 +579,66 @@ impl Window {
 
     fn update_doc_actions(&self) {
         let has = self.has_doc();
-        for a in ["zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find", "prev-page", "next-page", "goto-page", "tts-toggle", "save-highlights"] {
+        for a in [
+            "zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find",
+            "prev-page", "next-page", "goto-page", "tts-toggle", "save-highlights",
+            "rotate-cw", "rotate-ccw", "crop-margins",
+        ] {
             self.set_enabled(a, has);
         }
-        let sel = self.active_view().selection().is_some();
+        let view = self.active_view();
+        self.set_enabled("nav-back", has && view.can_go_back());
+        self.set_enabled("nav-forward", has && view.can_go_forward());
+        let sel = view.selection().is_some();
         for a in ["copy", "highlight", "tts-selection"] {
             self.set_enabled(a, sel);
         }
     }
 
-    fn apply_dark(&self, dark: bool) {
-        if let Some(s) = gtk::Settings::default() {
-            s.set_gtk_application_prefer_dark_theme(dark);
+    pub(super) fn sync_thumbs_active(&self) {
+        let active = self.sidebar.is_visible()
+            && self.sidebar_stack.visible_child_name().as_deref() == Some("thumbs");
+        self.thumbs.set_active(active);
+    }
+
+    pub(super) fn effective_theme(&self) -> EffectiveTheme {
+        match store::settings().theme_choice() {
+            Theme::Auto => {
+                if self.sys_theme.is_dark() { EffectiveTheme::Dark } else { EffectiveTheme::Light }
+            }
+            Theme::Light => EffectiveTheme::Light,
+            Theme::Dark => EffectiveTheme::Dark,
+            Theme::Sepia => EffectiveTheme::Sepia,
         }
-        let views: Vec<PdfView> = {
-            let mut st = self.st.borrow_mut();
-            st.dark = dark;
-            st.tabs.iter().map(|t| t.view.clone()).collect()
-        };
+    }
+
+    fn apply_theme(&self) {
+        let s = store::settings();
+        let choice = s.theme_choice();
+        let eff = self.effective_theme();
+        if let Some(gs) = gtk::Settings::default() {
+            if choice == Theme::Auto {
+                gs.reset_property("gtk-application-prefer-dark-theme");
+                if eff == EffectiveTheme::Dark {
+                    gs.set_gtk_application_prefer_dark_theme(true);
+                }
+            } else {
+                gs.set_gtk_application_prefer_dark_theme(eff == EffectiveTheme::Dark);
+            }
+        }
+        let views: Vec<PdfView> = self.st.borrow().tabs.iter().map(|t| t.view.clone()).collect();
         for v in views {
-            v.set_dark(dark);
+            v.set_visual_theme(eff, s.brightness, s.contrast);
+        }
+    }
+
+    fn rotate_by(self: &Rc<Self>, delta: i32) {
+        let view = self.active_view();
+        let rot = ((view.rotation() as i32 + delta).rem_euclid(360)) as u16;
+        view.set_rotation(rot);
+        self.thumbs.set_rotation(rot);
+        if let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) {
+            store::update_doc(&key, |d| d.rotation = rot);
         }
     }
 
@@ -602,6 +687,14 @@ impl Window {
             let v = t.active_view();
             v.scroll_to_page(v.current_page() + 1, None, true);
         });
+        self.action("nav-back", |t| {
+            t.active_view().jump_back();
+        });
+        self.action("nav-forward", |t| {
+            t.active_view().jump_forward();
+        });
+        self.action("rotate-cw", |t| t.rotate_by(90));
+        self.action("rotate-ccw", |t| t.rotate_by(-90));
         self.action("goto-page", |t| {
             t.page_entry.grab_focus();
         });
@@ -612,13 +705,102 @@ impl Window {
                 t.win.fullscreen()
             }
         });
-        self.toggle_action("dark", s.dark, |t, v| {
-            t.apply_dark(v);
-            store::update_settings(|s| s.dark = v);
+        // Stateful radio action for theme (auto / light / sepia / dark).
+        let init_theme = match s.theme_choice() {
+            Theme::Auto => "auto",
+            Theme::Light => "light",
+            Theme::Sepia => "sepia",
+            Theme::Dark => "dark",
+        };
+        let theme_act = gio::SimpleAction::new_stateful(
+            "theme",
+            Some(glib::VariantTy::STRING),
+            &init_theme.to_variant(),
+        );
+        let w = self.weak();
+        theme_act.connect_change_state(move |a, v| {
+            let Some(name) = v.and_then(|v| v.get::<String>()) else { return };
+            let th = match name.as_str() {
+                "auto" => Theme::Auto,
+                "light" => Theme::Light,
+                "sepia" => Theme::Sepia,
+                "dark" => Theme::Dark,
+                _ => return,
+            };
+            a.set_state(&name.to_variant());
+            store::update_settings(|s| {
+                s.theme = Some(th);
+                s.dark = th == Theme::Dark;
+            });
+            if let Some(t) = w.upgrade() {
+                t.apply_theme();
+            }
+        });
+        self.win.add_action(&theme_act);
+
+        self.action("cycle-theme", |t| {
+            let next = match store::settings().theme_choice() {
+                Theme::Light => ("sepia", "Sepia theme"),
+                Theme::Sepia => ("dark", "Dark theme"),
+                Theme::Dark => ("light", "Light theme"),
+                Theme::Auto => {
+                    if t.sys_theme.is_dark() { ("light", "Light theme") } else { ("dark", "Dark theme") }
+                }
+            };
+            if let Some(a) = t.win.lookup_action("theme") {
+                a.change_state(&next.0.to_variant());
+            }
+            t.toast(next.1);
+        });
+
+        // Stateful radio action for layout mode.
+        let init_layout = match s.layout {
+            LayoutMode::Continuous => "continuous",
+            LayoutMode::TwoPage => "twopage",
+            LayoutMode::SinglePage => "singlepage",
+        };
+        let layout_act = gio::SimpleAction::new_stateful(
+            "layout",
+            Some(glib::VariantTy::STRING),
+            &init_layout.to_variant(),
+        );
+        let w = self.weak();
+        layout_act.connect_change_state(move |a, v| {
+            let Some(name) = v.and_then(|v| v.get::<String>()) else { return };
+            let mode = match name.as_str() {
+                "continuous" => LayoutMode::Continuous,
+                "twopage" => LayoutMode::TwoPage,
+                "singlepage" => LayoutMode::SinglePage,
+                _ => return,
+            };
+            a.set_state(&name.to_variant());
+            store::update_settings(|s| s.layout = mode);
+            if let Some(t) = w.upgrade() {
+                let views: Vec<PdfView> = t.st.borrow().tabs.iter().map(|tab| tab.view.clone()).collect();
+                for v in views {
+                    v.set_layout_mode(mode);
+                }
+            }
+        });
+        self.win.add_action(&layout_act);
+
+        self.toggle_action("cover-page", s.cover_page, |t, v| {
+            let views: Vec<PdfView> = t.st.borrow().tabs.iter().map(|tab| tab.view.clone()).collect();
+            for view in views {
+                view.set_cover_page(v);
+            }
+            store::update_settings(|s| s.cover_page = v);
+        });
+        self.toggle_action("crop-margins", false, |t, v| {
+            t.active_view().set_crop_margins(v);
+            if let Some(key) = t.st.borrow().active().and_then(|tab| tab.key.clone()) {
+                store::update_doc(&key, |d| d.crop_margins = v);
+            }
         });
         self.toggle_action("sidebar", s.sidebar, |t, v| {
             t.sidebar.set_visible(v);
             t.sidebar_btn.set_active(v);
+            t.sync_thumbs_active();
             store::update_settings(|s| s.sidebar = v);
         });
         self.action("find", |t| {
@@ -733,7 +915,12 @@ impl Window {
             ("win.zoom-fit", &["<Ctrl>0"]),
             ("win.zoom-reset", &["<Ctrl><Alt>0"]),
             ("win.sidebar", &["F9"]),
-            ("win.dark", &["<Ctrl>i"]),
+            ("win.cycle-theme", &["<Ctrl>i"]),
+            ("win.nav-back", &["<Alt>Left"]),
+            ("win.nav-forward", &["<Alt>Right"]),
+            ("win.rotate-cw", &["<Ctrl>r"]),
+            ("win.rotate-ccw", &["<Ctrl><Shift>r"]),
+            ("win.crop-margins", &["<Ctrl><Shift>m"]),
             ("win.bookmark-add", &["<Ctrl>d"]),
             ("win.copy", &["<Ctrl>c"]),
             ("win.highlight", &["<Ctrl>h"]),
@@ -752,12 +939,62 @@ impl Window {
         }
     }
 
-    fn connect_signals(self: &Rc<Self>, voice_dd: &gtk::DropDown, rate_spin: &gtk::SpinButton) {
+    fn connect_signals(
+        self: &Rc<Self>,
+        voice_dd: &gtk::DropDown,
+        rate_spin: &gtk::SpinButton,
+        comfort_pop: &comfort::ComfortPopover,
+    ) {
         let w = self.weak();
         self.sidebar_btn.connect_toggled(move |b| {
             if let Some(t) = w.upgrade() {
                 t.set_toggle("sidebar", b.is_active());
             }
+        });
+        let w = self.weak();
+        self.sidebar_stack.connect_visible_child_name_notify(move |_| {
+            if let Some(t) = w.upgrade() {
+                t.sync_thumbs_active();
+            }
+        });
+        let w = self.weak();
+        self.thumbs.connect_select(move |page| {
+            if let Some(t) = w.upgrade() {
+                let view = t.active_view();
+                view.record_jump();
+                view.scroll_to_page(page, None, false);
+                view.grab_focus();
+            }
+        });
+        let w = self.weak();
+        self.sys_theme.connect_changed(move |_| {
+            if let Some(t) = w.upgrade()
+                && store::settings().theme_choice() == Theme::Auto
+            {
+                t.apply_theme();
+            }
+        });
+        let w = self.weak();
+        comfort_pop.brightness.connect_value_changed(move |sc| {
+            let v = sc.value();
+            store::update_settings(|s| s.brightness = v);
+            if let Some(t) = w.upgrade() {
+                t.apply_theme();
+            }
+        });
+        let w = self.weak();
+        comfort_pop.contrast.connect_value_changed(move |sc| {
+            let v = sc.value();
+            store::update_settings(|s| s.contrast = v);
+            if let Some(t) = w.upgrade() {
+                t.apply_theme();
+            }
+        });
+        let b_sc = comfort_pop.brightness.clone();
+        let c_sc = comfort_pop.contrast.clone();
+        comfort_pop.reset_btn.connect_clicked(move |_| {
+            b_sc.set_value(0.0);
+            c_sc.set_value(1.0);
         });
 
         let w = self.weak();
@@ -765,6 +1002,7 @@ impl Window {
             let Some(t) = w.upgrade() else { return };
             let view = t.active_view();
             if let Ok(n) = e.text().trim().parse::<i32>() {
+                view.record_jump();
                 view.scroll_to_page(n - 1, None, false);
             }
             view.grab_focus();
@@ -843,7 +1081,9 @@ impl Window {
             let Some(t) = w.upgrade() else { return };
             let Some(key) = t.st.borrow().active().and_then(|tab| tab.key.clone()) else { return };
             if let Some(b) = store::doc(&key).bookmarks.get(row.index() as usize) {
-                t.active_view().scroll_to_page(b.page, Some(b.y + 20.0), false);
+                let view = t.active_view();
+                view.record_jump();
+                view.scroll_to_page(b.page, Some(b.y + 20.0), false);
             }
         });
         let w = self.weak();
@@ -854,7 +1094,9 @@ impl Window {
                 (h.page, y)
             });
             if let Some((page, y)) = target {
-                t.active_view().scroll_to_page(page, Some(y), false);
+                let view = t.active_view();
+                view.record_jump();
+                view.scroll_to_page(page, Some(y), false);
             }
         });
         let w = self.weak();
@@ -962,6 +1204,7 @@ impl Window {
         self.win.connect_close_request(move |_| {
             if let Some(t) = w.upgrade() {
                 t.tts.stop();
+                t.thumbs.shutdown();
                 t.ctx_menu.popdown();
                 if t.ctx_menu.parent().is_some() {
                     t.ctx_menu.unparent();
@@ -1072,7 +1315,10 @@ impl Window {
             ("Ctrl + wheel, pinch, Ctrl +/-", "Zoom"),
             ("Ctrl+0 / Ctrl+Alt+0", "Fit width / actual size"),
             ("F9", "Toggle sidebar"),
-            ("Ctrl+I", "Dark mode"),
+            ("Ctrl+I", "Cycle theme (Light / Sepia / Dark)"),
+            ("Ctrl+R / Ctrl+Shift+R", "Rotate clockwise / counterclockwise"),
+            ("Ctrl+Shift+M", "Toggle crop blank margins"),
+            ("Alt+Left / Alt+Right", "Back / forward jump history"),
             ("F5 / Shift+F5", "Read aloud: play-pause / stop"),
             ("Ctrl+F5", "Read selection only"),
             ("Ctrl+Shift+L", "Follow read-aloud on/off"),

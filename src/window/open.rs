@@ -197,8 +197,16 @@ impl Window {
         let ds = store::doc(&key);
         let restore = (ds.last_opened > 0).then_some((ds.page, ds.frac));
         view.load(uri.as_str(), password.clone(), doc.clone(), restore, ds.zoom);
+        view.set_rotation(ds.rotation);
+        view.set_crop_margins(ds.crop_margins);
         if !is_active {
             view.suspend_rendering();
+        } else {
+            if let Some(a) = self.win.lookup_action("crop-margins").and_then(|a| a.downcast::<gio::SimpleAction>().ok()) {
+                a.set_state(&ds.crop_margins.to_variant());
+            }
+            self.thumbs.load(uri.as_str(), password.clone(), &doc, ds.rotation);
+            self.sync_thumbs_active();
         }
         let pdf_highlights = pdf::document_highlights(&doc);
         let merged = crate::highlights::merge_highlights(&ds.highlights, &pdf_highlights);

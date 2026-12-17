@@ -94,14 +94,17 @@ impl Window {
 
     /// Create a new empty tab and make it active.
     pub(super) fn new_tab(self: &Rc<Self>) -> u64 {
-        let (id, dark) = {
+        let id = {
             let mut st = self.st.borrow_mut();
             st.next_tab_id += 1;
-            (st.next_tab_id, st.dark)
+            st.next_tab_id
         };
+        let s = store::settings();
         let stack_name = format!("tab-{id}");
         let view = PdfView::default();
-        view.set_dark(dark);
+        view.set_layout_mode(s.layout);
+        view.set_cover_page(s.cover_page);
+        view.set_visual_theme(self.effective_theme(), s.brightness, s.contrast);
         self.attach_view_callbacks(&view, id);
         let sw = make_scrolled_view(&view);
         self.tab_stack.add_named(&sw, Some(&stack_name));
@@ -191,9 +194,11 @@ impl Window {
         cb.page_changed = Some(Rc::new(move |p| {
             if let Some(t) = w.upgrade()
                 && t.active_tab_id() == tab_id
-                && !t.page_entry.has_focus()
             {
-                t.page_entry.set_text(&(p + 1).to_string());
+                if !t.page_entry.has_focus() {
+                    t.page_entry.set_text(&(p + 1).to_string());
+                }
+                t.thumbs.set_current_page(p);
             }
         }));
         let w = self.weak();
@@ -210,6 +215,16 @@ impl Window {
                 && t.active_tab_id() == tab_id
             {
                 t.update_doc_actions();
+            }
+        }));
+        let w = self.weak();
+        cb.history_changed = Some(Rc::new(move |back, fwd| {
+            if let Some(t) = w.upgrade()
+                && t.active_tab_id() == tab_id
+            {
+                let has = t.has_doc();
+                t.set_enabled("nav-back", has && back);
+                t.set_enabled("nav-forward", has && fwd);
             }
         }));
         let w = self.weak();
@@ -336,10 +351,29 @@ impl Window {
         self.refresh_results_list();
 
         // Refresh sidebar for active tab.
+        let (local, password, crop_margins) = {
+            let st = self.st.borrow();
+            st.active()
+                .map(|tab| {
+                    let crop = tab.key.as_deref().map(|k| store::doc(k).crop_margins).unwrap_or(false);
+                    (tab.local.clone(), tab.password.clone(), crop)
+                })
+                .unwrap_or((None, None, false))
+        };
+        if let Some(a) = self.win.lookup_action("crop-margins").and_then(|a| a.downcast::<gio::SimpleAction>().ok()) {
+            a.set_state(&crop_margins.to_variant());
+        }
         if let Some(doc) = view.document() {
             self.build_outline(&doc);
+            if let Some(local) = local {
+                let uri = gio::File::for_path(&local).uri();
+                self.thumbs.load(uri.as_str(), password, &doc, view.rotation());
+                self.thumbs.set_current_page(view.current_page());
+                self.sync_thumbs_active();
+            }
         } else {
             self.outline_list.remove_all();
+            self.thumbs.clear();
             if let Some(tab) = self.st.borrow_mut().active_mut() {
                 tab.outline.clear();
             }

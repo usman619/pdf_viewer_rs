@@ -255,22 +255,53 @@ impl PdfView {
             }
             let vh = v.st().alloc.1 as f64;
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let single = v.layout_mode() == LayoutMode::SinglePage;
+            let (_, sy) = v.scroll_pos();
+            let (_, max_sy) = v.max_scroll();
             use gdk::Key;
             match key {
                 Key::Down | Key::j => v.scroll_by_smooth(0.0, KEY_STEP),
                 Key::Up | Key::k => v.scroll_by_smooth(0.0, -KEY_STEP),
                 Key::Left | Key::h => v.scroll_by_smooth(-KEY_STEP, 0.0),
                 Key::Right | Key::l => v.scroll_by_smooth(KEY_STEP, 0.0),
-                Key::Page_Down => v.scroll_by_smooth(0.0, vh * 0.9),
-                Key::Page_Up => v.scroll_by_smooth(0.0, -vh * 0.9),
-                Key::space => v.scroll_by_smooth(0.0, if shift { -vh * 0.9 } else { vh * 0.9 }),
+                Key::Page_Down => {
+                    if single && sy >= max_sy - 1.0 {
+                        v.scroll_to_page(v.current_page() + 1, None, false);
+                    } else {
+                        v.scroll_by_smooth(0.0, vh * 0.9);
+                    }
+                }
+                Key::Page_Up => {
+                    if single && sy <= 1.0 {
+                        v.scroll_to_page(v.current_page() - 1, None, false);
+                    } else {
+                        v.scroll_by_smooth(0.0, -vh * 0.9);
+                    }
+                }
+                Key::space => {
+                    if single && !shift && sy >= max_sy - 1.0 {
+                        v.scroll_to_page(v.current_page() + 1, None, false);
+                    } else if single && shift && sy <= 1.0 {
+                        v.scroll_to_page(v.current_page() - 1, None, false);
+                    } else {
+                        v.scroll_by_smooth(0.0, if shift { -vh * 0.9 } else { vh * 0.9 });
+                    }
+                }
                 Key::Home => {
-                    let x = v.scroll_pos().0;
-                    v.animate_to(x, 0.0)
+                    if single {
+                        v.scroll_to_page(0, None, false);
+                    } else {
+                        let x = v.scroll_pos().0;
+                        v.animate_to(x, 0.0);
+                    }
                 }
                 Key::End => {
-                    let x = v.scroll_pos().0;
-                    v.animate_to(x, f64::MAX)
+                    if single {
+                        v.scroll_to_page(v.n_pages() - 1, None, false);
+                    } else {
+                        let x = v.scroll_pos().0;
+                        v.animate_to(x, f64::MAX);
+                    }
                 }
                 _ => return glib::Propagation::Proceed,
             }

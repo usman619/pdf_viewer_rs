@@ -11,21 +11,34 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+1..9` jump, middle-click closes).
   Background tabs release their render caches and worker threads to keep memory low. Recent documents
   (up to 20, with Clear) appear on the empty-window screen and in the menu.
-- **Sidebar** (F9): table of contents, bookmarks, highlights, search results.
+- **Page layouts & navigation**:
+  - Continuous single column, **two-page book spread** (with optional "cover page alone"), and **single-page**
+    mode — selectable from the View & Comfort popover or main menu and remembered;
+  - **Rotate pages** 90° clockwise/counterclockwise (`Ctrl+R` / `Ctrl+Shift+R`), remembered per document;
+  - **Back / forward jump history** (`Alt+Left` / `Alt+Right` and header buttons) for links, contents,
+    bookmarks, highlights, thumbnails, search hits and page jumps (not ordinary scrolling).
+- **Sidebar** (F9): table of contents, bookmarks, highlights, lazy **page thumbnail strip**, and clickable
+  **Search Results**.
 - **Find** (Ctrl+F): runs on a background thread starting at the current page, with case, whole-word,
   and **regular expression** (`.*`) options, Enter / Shift+Enter to move between matches, and a clickable
-  **Search Results** list in the sidebar with page numbers and context snippets.
+  Search Results list in the sidebar with page numbers and context snippets.
 - **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights** (in Yellow, Green, Blue, Pink, or Orange —
   pick the color from the sidebar or context menu, change colors and attach notes to existing highlights),
-  Ctrl+E **searches the web**. Right-click for the context menu. Links in the PDF are clickable.
+  Ctrl+E **searches the web**, Ctrl+F5 **reads the selection aloud**. Right-click for the context menu.
+  Links in the PDF are clickable.
 - **Standard PDF highlight annotations**: existing highlight annotations (with their colors and notes) are read
   from opened PDFs into the sidebar without duplicating ones `pdfv` created, and **Save Copy with Highlights…**
   (Ctrl+Shift+S) writes a copy containing your highlights as standard PDF annotations visible in other viewers
   (Evince, Okular, Acrobat) without overwriting the original file.
-- **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position and zoom are remembered per document
-  in `~/.local/share/pdfv/state.json`.
-- **Dark mode** (Ctrl+I): dark UI, and pages are inverted with hue rotation so images and colored
-  links keep their colors.
+- **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position, rotation, crop and zoom are remembered per
+  document in `~/.local/share/pdfv/state.json`.
+- **Reading comfort**:
+  - **Themes** (`Ctrl+I` cycles Light / Sepia / Dark, or choose **Auto (System)** / Light / Sepia / Dark from
+    the menu or popover). Dark mode inverts with hue rotation so images and colored links keep their colors;
+    Auto follows the system color-scheme preference via the XDG Desktop Portal;
+  - **Brightness & contrast** sliders in the View & Comfort popover, applied at draw time via a GPU color
+    matrix with no page re-rendering;
+  - **Auto-crop blank margins** (`Ctrl+Shift+M`), detected off the UI thread and remembered per document.
 - **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices and automatic **offline fallback** (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`):
   - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
     (detected from the page layout); the first chunk is short so speech starts quickly;
@@ -76,10 +89,12 @@ Source layout (`src/`):
 - `main.rs` – application entry.
 - `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `recent.rs`
   (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
-  highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `search.rs` (find),
-  `results.rs` (regex matching & sidebar results list).
+  highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `thumbs.rs` (lazy page
+  thumbnail strip), `comfort.rs` (layout & reading comfort popover), `theme.rs` (XDG portal auto theme),
+  `search.rs` (find), `results.rs` (regex matching & sidebar results list).
 - `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
-  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard).
+  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard), `color.rs` (theme & brightness/contrast
+  matrix, tested), `jumps.rs` (back/forward jump history, tested), `crop.rs` (auto-crop margin detection, tested).
 - `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
   `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing), `offline.rs` (piper / espeak-ng fallback
   & approximate cue synthesis); `audio.rs` is the gapless audio output (MP3 + WAV decoding).

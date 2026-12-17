@@ -269,6 +269,9 @@ impl Window {
             (tab.view.clone(), tab.search.cur.and_then(|c| tab.search.hits.get(c).copied()))
         };
         if let Some((p, r)) = hit {
+            if p != view.current_page() {
+                view.record_jump();
+            }
             view.ensure_visible(p, r);
         }
     }
