@@ -4,17 +4,25 @@
 
 use crate::pdf::{self, Dest, Link, LinkTarget, RectF};
 use crate::render::{Job, RenderPool, Rendered};
+use crate::store::LayoutMode;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+pub mod color;
+pub mod crop;
 mod draw;
 mod history;
 mod input;
+pub mod jumps;
 mod layout;
 mod motion;
+
+pub use color::EffectiveTheme;
 
 const GAP: f64 = 12.0;
 const MARGIN: f64 = 16.0;
@@ -61,6 +69,7 @@ pub struct Callbacks {
     pub page_changed: Option<Rc<dyn Fn(i32)>>,
     pub zoom_changed: Option<Rc<dyn Fn(f64)>>,
     pub selection_changed: Option<Rc<dyn Fn(bool)>>,
+    pub history_changed: Option<Rc<dyn Fn(bool, bool)>>,
     pub open_uri: Option<Rc<dyn Fn(String)>>,
     pub context_menu: Option<Rc<dyn Fn(f64, f64)>>,
 }
@@ -70,9 +79,20 @@ type Drag = (f64, f64, Option<(i32, f64, f64)>, bool);
 
 pub struct State {
     doc: Option<poppler::Document>,
+    doc_uri: Option<String>,
+    doc_password: Option<String>,
     sizes: Vec<(f64, f64)>,
-    max_w: f64,
+    crops: Vec<Option<RectF>>,
+    crop_margins: bool,
+    crop_cancel: Option<Arc<AtomicBool>>,
+    crop_gen: u64,
+    rotation: u16,
+    layout_mode: LayoutMode,
+    cover_page: bool,
+    single_page: i32,
+    xs: Vec<f64>,
     ys: Vec<f64>,
+    rows: Vec<layout::LayoutRow>,
     content_w: f64,
     content_h: f64,
     zoom: f64,
@@ -80,7 +100,10 @@ pub struct State {
     cache: HashMap<i32, (f64, gdk::Texture)>,
     pool: Option<RenderPool>,
     pool_gen: u64,
-    dark: bool,
+    theme: EffectiveTheme,
+    brightness: f64,
+    contrast: f64,
+    jumps: jumps::JumpHistory,
     hits: Rc<Vec<(i32, RectF)>>,
     cur_hit: Option<usize>,
     highlights: Vec<(i32, Vec<RectF>)>,
@@ -117,9 +140,20 @@ impl Default for State {
     fn default() -> Self {
         Self {
             doc: None,
+            doc_uri: None,
+            doc_password: None,
             sizes: vec![],
-            max_w: 1.0,
+            crops: vec![],
+            crop_margins: false,
+            crop_cancel: None,
+            crop_gen: 0,
+            rotation: 0,
+            layout_mode: LayoutMode::Continuous,
+            cover_page: true,
+            single_page: 0,
+            xs: vec![],
             ys: vec![],
+            rows: vec![],
             content_w: 0.0,
             content_h: 0.0,
             zoom: 1.0,
@@ -127,7 +161,10 @@ impl Default for State {
             cache: HashMap::new(),
             pool: None,
             pool_gen: 0,
-            dark: false,
+            theme: EffectiveTheme::Light,
+            brightness: 0.0,
+            contrast: 1.0,
+            jumps: jumps::JumpHistory::default(),
             hits: Rc::new(vec![]),
             cur_hit: None,
             highlights: vec![],
@@ -317,18 +354,29 @@ impl PdfView {
 
     pub fn load(&self, uri: &str, password: Option<String>, doc: poppler::Document, restore: Option<(i32, f64)>, zoom: Option<f64>) {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 2);
-        let pool = RenderPool::new(uri, password, threads);
+        let pool = RenderPool::new(uri, password.clone(), threads);
         let rx = pool.rx.clone();
         let generation = {
             let mut st = self.st_mut();
             if let Some(old) = st.pool.take() {
                 old.stop();
             }
+            if let Some(c) = st.crop_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
             let sizes: Vec<(f64, f64)> =
                 (0..doc.n_pages()).map(|i| doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0))).collect();
-            st.max_w = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
+            let n = sizes.len();
             st.sizes = sizes;
+            st.crops = vec![None; n];
+            st.crop_margins = false;
+            st.crop_gen += 1;
+            st.rotation = 0;
+            st.single_page = restore.map(|r| r.0).unwrap_or(0).clamp(0, (n as i32 - 1).max(0));
             st.doc = Some(doc);
+            st.doc_uri = Some(uri.to_string());
+            st.doc_password = password;
+            st.jumps.clear();
             st.cache.clear();
             st.links.clear();
             st.hits = Rc::new(vec![]);
@@ -368,6 +416,7 @@ impl PdfView {
         self.queue_allocate();
         self.queue_draw();
         self.emit_zoom();
+        self.emit_history();
     }
 
     pub fn document(&self) -> Option<poppler::Document> {
@@ -377,8 +426,12 @@ impl PdfView {
         self.st().n()
     }
     pub fn shutdown(&self) {
-        if let Some(p) = self.st_mut().pool.take() {
+        let mut st = self.st_mut();
+        if let Some(p) = st.pool.take() {
             p.stop();
+        }
+        if let Some(c) = st.crop_cancel.take() {
+            c.store(true, Ordering::Relaxed);
         }
     }
 
@@ -481,7 +534,8 @@ impl PdfView {
             let y = {
                 let st = self.st();
                 let p = p.clamp(0, (st.n() - 1).max(0));
-                st.ys.get(p as usize).map(|y| y + frac * st.sizes[p as usize].1 * st.zoom).unwrap_or(0.0)
+                let (_, py, _, ph) = st.page_rect(p);
+                py + frac * ph
             };
             self.set_scroll(0.0, y);
         } else if let Some(a) = anchor
@@ -529,8 +583,10 @@ impl PdfView {
             if st.sizes.is_empty() {
                 return;
             }
-            let (px, py, _, _) = st.page_rect(a.0.clamp(0, st.n() - 1));
-            (px + a.1 * st.zoom - ax, py + a.2 * st.zoom - ay)
+            let p = a.0.clamp(0, st.n() - 1);
+            let (px, py, _, _) = st.page_rect(p);
+            let (dx, dy) = st.pdf_to_display(p, a.1, a.2);
+            (px + dx * st.zoom - ax, py + dy * st.zoom - ay)
         };
         self.set_scroll(x, y);
     }
@@ -596,24 +652,54 @@ impl PdfView {
             return None;
         }
         let (p, px, py) = st.doc_point(sx + x, sy + y);
-        let (w, h) = st.sizes[p as usize];
-        (px >= 0.0 && px <= w && py >= 0.0 && py <= h).then_some((p, px, py))
+        st.page_crop(p).contains(px, py).then_some((p, px, py))
     }
 
     // ---------------------------------------------------------------- navigation
 
     pub fn scroll_to_page(&self, page: i32, y_pt: Option<f64>, smooth: bool) {
-        let y = {
-            let st = self.st();
+        let (switched, y) = {
+            let mut st = self.st_mut();
             if st.sizes.is_empty() {
                 return;
             }
             let p = page.clamp(0, st.n() - 1);
-            match y_pt {
-                Some(y) => st.ys[p as usize] + y * st.zoom - 24.0,
-                None => st.ys[p as usize] - GAP / 2.0,
+            let mut switched = false;
+            if st.layout_mode == LayoutMode::SinglePage && st.single_page != p {
+                st.single_page = p;
+                let w = st.alloc.0 as f64;
+                if st.fit_width && w > 0.0 {
+                    st.zoom = st.fit_zoom(w);
+                }
+                st.relayout(w);
+                switched = true;
             }
+            let (_, py, _, _) = st.page_rect(p);
+            let target_y = match y_pt {
+                Some(y) => {
+                    let (_, dy) = st.pdf_to_display(p, st.page_crop(p).x1, y);
+                    py + dy * st.zoom - 24.0
+                }
+                None => {
+                    if st.layout_mode == LayoutMode::SinglePage {
+                        0.0
+                    } else {
+                        py - GAP / 2.0
+                    }
+                }
+            };
+            (switched, target_y)
         };
+        if switched {
+            self.configure_adjustments();
+            self.st_mut().target = None;
+            self.set_scroll(0.0, y);
+            self.queue_draw();
+            self.schedule_renders();
+            self.update_page();
+            self.emit_zoom();
+            return;
+        }
         let x = self.scroll_pos().0;
         if smooth {
             self.animate_to(x, y);
@@ -624,24 +710,102 @@ impl PdfView {
     }
 
     pub fn goto_dest(&self, d: Dest) {
+        self.record_jump();
         self.scroll_to_page(d.page, d.y, false);
+    }
+
+    pub fn record_jump(&self) {
+        let (page, _, y) = self.top_point();
+        {
+            let mut st = self.st_mut();
+            if st.sizes.is_empty() {
+                return;
+            }
+            st.jumps.record(jumps::JumpPos { page, y });
+        }
+        self.emit_history();
+    }
+
+    pub fn jump_back(&self) -> bool {
+        let (page, _, y) = self.top_point();
+        let dest = self.st_mut().jumps.back(jumps::JumpPos { page, y });
+        self.emit_history();
+        if let Some(d) = dest {
+            self.scroll_to_page(d.page, Some(d.y), false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn jump_forward(&self) -> bool {
+        let (page, _, y) = self.top_point();
+        let dest = self.st_mut().jumps.forward(jumps::JumpPos { page, y });
+        self.emit_history();
+        if let Some(d) = dest {
+            self.scroll_to_page(d.page, Some(d.y), false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.st().jumps.can_go_back()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.st().jumps.can_go_forward()
+    }
+
+    fn emit_history(&self) {
+        let (back, fwd) = {
+            let st = self.st();
+            (st.jumps.can_go_back(), st.jumps.can_go_forward())
+        };
+        let cb = self.imp().cb.borrow().history_changed.clone();
+        if let Some(cb) = cb {
+            cb(back, fwd);
+        }
     }
 
     /// Scroll (smoothly) so a page rectangle is comfortably visible.
     pub fn ensure_visible(&self, page: i32, r: RectF) {
-        let (sx, sy) = self.scroll_pos();
-        let (tx, ty) = {
-            let st = self.st();
+        let switched = {
+            let mut st = self.st_mut();
             if page < 0 || page >= st.n() {
                 return;
             }
+            if st.layout_mode == LayoutMode::SinglePage && st.single_page != page {
+                st.single_page = page;
+                let w = st.alloc.0 as f64;
+                if st.fit_width && w > 0.0 {
+                    st.zoom = st.fit_zoom(w);
+                }
+                st.relayout(w);
+                true
+            } else {
+                false
+            }
+        };
+        if switched {
+            self.configure_adjustments();
+            self.queue_draw();
+            self.schedule_renders();
+            self.update_page();
+            self.emit_zoom();
+        }
+        let (sx, sy) = self.scroll_pos();
+        let (tx, ty) = {
+            let st = self.st();
             let (px, py, _, _) = st.page_rect(page);
+            let dr = st.pdf_rect_to_display(page, r);
             let (vw, vh) = (st.alloc.0 as f64, st.alloc.1 as f64);
-            let top = py + r.y1 * st.zoom;
-            let bot = py + r.y2 * st.zoom;
+            let top = py + dr.y1 * st.zoom;
+            let bot = py + dr.y2 * st.zoom;
             let ty = if top < sy + vh * 0.12 || bot > sy + vh * 0.8 { top - vh * 0.3 } else { sy };
-            let left = px + r.x1 * st.zoom;
-            let right = px + r.x2 * st.zoom;
+            let left = px + dr.x1 * st.zoom;
+            let right = px + dr.x2 * st.zoom;
             let tx = if left < sx || right > sx + vw { left - 40.0 } else { sx };
             (tx, ty)
         };
@@ -650,14 +814,181 @@ impl PdfView {
         }
     }
 
+    // ---------------------------------------------------------------- layout & comfort controls
+
+    fn relayout_keeping_anchor(&self) {
+        let (sx, sy) = self.scroll_pos();
+        let (anchor, cx, cy) = {
+            let st = self.st();
+            if st.sizes.is_empty() {
+                return;
+            }
+            let cx = st.alloc.0 as f64 / 2.0;
+            let cy = st.alloc.1 as f64 * 0.2;
+            (st.doc_point(sx + cx, sy + cy), cx, cy)
+        };
+        let zoom_changed = {
+            let mut st = self.st_mut();
+            let old_z = st.zoom;
+            let w = st.alloc.0 as f64;
+            if st.fit_width && w > 0.0 {
+                st.zoom = st.fit_zoom(w);
+            }
+            st.relayout(w);
+            (st.zoom - old_z).abs() > 1e-9
+        };
+        self.configure_adjustments();
+        self.apply_anchor(anchor, cx, cy);
+        self.queue_draw();
+        self.schedule_renders();
+        self.update_page();
+        if zoom_changed {
+            self.emit_zoom();
+        }
+    }
+
+    pub fn set_layout_mode(&self, mode: LayoutMode) {
+        let cur = self.current_page();
+        {
+            let mut st = self.st_mut();
+            if st.layout_mode == mode {
+                return;
+            }
+            st.layout_mode = mode;
+            if mode == LayoutMode::SinglePage {
+                st.single_page = cur.clamp(0, (st.n() - 1).max(0));
+            }
+        }
+        self.relayout_keeping_anchor();
+    }
+
+    pub fn layout_mode(&self) -> LayoutMode {
+        self.st().layout_mode
+    }
+
+    pub fn set_cover_page(&self, cover: bool) {
+        {
+            let mut st = self.st_mut();
+            if st.cover_page == cover {
+                return;
+            }
+            st.cover_page = cover;
+        }
+        if self.st().layout_mode == LayoutMode::TwoPage {
+            self.relayout_keeping_anchor();
+        }
+    }
+
+    pub fn set_rotation(&self, rot: u16) {
+        let rot = (rot % 360) / 90 * 90;
+        {
+            let mut st = self.st_mut();
+            if st.rotation == rot {
+                return;
+            }
+            st.rotation = rot;
+        }
+        self.relayout_keeping_anchor();
+    }
+
+    pub fn rotation(&self) -> u16 {
+        self.st().rotation
+    }
+
+    pub fn set_crop_margins(&self, enabled: bool) {
+        let need_scan = {
+            let mut st = self.st_mut();
+            if st.crop_margins == enabled {
+                return;
+            }
+            st.crop_margins = enabled;
+            if !enabled {
+                if let Some(c) = st.crop_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                false
+            } else {
+                st.crops.iter().any(|c| c.is_none())
+            }
+        };
+        self.relayout_keeping_anchor();
+        if need_scan {
+            self.start_crop_scan();
+        }
+    }
+
+    pub fn crop_margins(&self) -> bool {
+        self.st().crop_margins
+    }
+
+    fn start_crop_scan(&self) {
+        let (uri, password, start_page, generation) = {
+            let mut st = self.st_mut();
+            let Some(uri) = st.doc_uri.clone() else { return };
+            if let Some(c) = st.crop_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            st.crop_gen += 1;
+            let cur = st.cur_page.max(0);
+            (uri, st.doc_password.clone(), cur, st.crop_gen)
+        };
+        let (cancel, rx) = crop::start_crop_scan(uri, password, start_page);
+        self.st_mut().crop_cancel = Some(cancel);
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(batch) = rx.recv().await {
+                let Some(v) = weak.upgrade() else { break };
+                let apply = {
+                    let mut st = v.st_mut();
+                    if st.crop_gen != generation || !st.crop_margins {
+                        break;
+                    }
+                    let mut changed = false;
+                    for (p, r) in batch {
+                        if let Some(slot) = st.crops.get_mut(p as usize) {
+                            *slot = Some(r);
+                            changed = true;
+                        }
+                    }
+                    changed
+                };
+                if apply {
+                    v.relayout_keeping_anchor();
+                }
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- overlays
 
     pub fn set_dark(&self, dark: bool) {
-        self.st_mut().dark = dark;
-        if dark {
-            self.add_css_class("dark");
-        } else {
-            self.remove_css_class("dark");
+        let (b, c) = {
+            let st = self.st();
+            (st.brightness, st.contrast)
+        };
+        self.set_visual_theme(if dark { EffectiveTheme::Dark } else { EffectiveTheme::Light }, b, c);
+    }
+
+    pub fn set_visual_theme(&self, theme: EffectiveTheme, brightness: f64, contrast: f64) {
+        {
+            let mut st = self.st_mut();
+            st.theme = theme;
+            st.brightness = brightness;
+            st.contrast = contrast;
+        }
+        match theme {
+            EffectiveTheme::Dark => {
+                self.add_css_class("dark");
+                self.remove_css_class("sepia");
+            }
+            EffectiveTheme::Sepia => {
+                self.remove_css_class("dark");
+                self.add_css_class("sepia");
+            }
+            EffectiveTheme::Light => {
+                self.remove_css_class("dark");
+                self.remove_css_class("sepia");
+            }
         }
         self.queue_draw();
     }
