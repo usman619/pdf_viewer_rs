@@ -174,9 +174,12 @@ impl Window {
         let view = self.active_view();
         let ctx = view.point_at(x, y);
         let hl = view.highlight_at(x, y);
+        let link = view.uri_at(x, y);
+        self.set_enabled("copy-link", link.is_some());
         if let Some(tab) = self.st.borrow_mut().active_mut() {
             tab.ctx = ctx;
             tab.ctx_hl = hl;
+            tab.ctx_link = link;
         }
         let sel = view.selection().is_some();
         let editable_hl = self.ctx_store_highlight().is_some();

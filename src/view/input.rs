@@ -22,6 +22,14 @@ impl PdfView {
         self.links_for(p).iter().find(|l| l.rect.contains(px, py)).map(|l| l.target.clone())
     }
 
+    /// External address (web / mail link) under the point, if any.
+    pub fn uri_at(&self, x: f64, y: f64) -> Option<String> {
+        match self.link_at(x, y)? {
+            LinkTarget::Uri(u) => Some(u),
+            LinkTarget::Dest(_) => None,
+        }
+    }
+
     pub(super) fn set_cursor_name(&self, name: &'static str) {
         if self.st().cursor != name {
             self.st_mut().cursor = name;

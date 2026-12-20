@@ -449,6 +449,7 @@ impl Window {
         let ctx_model = gio::Menu::new();
         let c1 = gio::Menu::new();
         c1.append(Some("Copy"), Some("win.copy"));
+        c1.append(Some("Copy Link Address"), Some("win.copy-link"));
         c1.append(Some("Highlight"), Some("win.highlight"));
         c1.append_submenu(Some("Highlight Color"), &highlights::color_submenu("win.highlight-color"));
         c1.append(Some("Search the Web"), Some("win.web-search"));
@@ -831,6 +832,13 @@ impl Window {
             if let Some((_, _, text)) = t.active_view().selection() {
                 t.win.clipboard().set_text(&text);
                 t.toast("Copied");
+            }
+        });
+        self.action("copy-link", |t| {
+            let link = t.st.borrow().active().and_then(|tab| tab.ctx_link.clone());
+            if let Some(u) = link {
+                t.win.clipboard().set_text(&u);
+                t.toast("Link address copied");
             }
         });
         self.action("highlight", |t| t.add_highlight());
