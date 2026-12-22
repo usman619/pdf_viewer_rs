@@ -54,9 +54,15 @@ pub const VOICES: &[&str] = &[
     "en-US-AriaNeural",
     "en-US-JennyNeural",
     "en-US-GuyNeural",
+    // Each multilingual voice next to its plain twin: same speaker, but the
+    // plain one answers faster and fails far less often.
+    "en-US-AndrewNeural",
     "en-US-AndrewMultilingualNeural",
+    "en-US-AvaNeural",
     "en-US-AvaMultilingualNeural",
+    "en-US-EmmaNeural",
     "en-US-EmmaMultilingualNeural",
+    "en-US-BrianNeural",
     "en-US-BrianMultilingualNeural",
     "en-GB-SoniaNeural",
     "en-GB-RyanNeural",
@@ -661,7 +667,11 @@ impl Tts {
             let why = if e.contains("timed out") {
                 "Edge TTS timed out".to_string()
             } else if e == NO_AUDIO {
-                format!("The {} voice isn't responding (try another voice)", self.st.borrow().voice)
+                let voice = self.st.borrow().voice.clone();
+                match voice.strip_suffix("MultilingualNeural") {
+                    Some(base) => format!("The {voice} voice isn't responding (try {base}Neural)"),
+                    None => format!("The {voice} voice isn't responding (try another voice)"),
+                }
             } else {
                 "Can't reach Edge TTS".to_string()
             };
