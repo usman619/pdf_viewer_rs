@@ -58,6 +58,18 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   waits on the network. Reopening an unchanged file is instant (cache key = URI + size + mtime; the cache
   is capped at 2 GiB in `~/.cache/pdfv/docs`).
 
+## Download
+Prebuilt packages for x86_64 Linux are on the [Releases](https://github.com/usman619/pdf_viewer_rs/releases) page:
+
+| Package | For | Install |
+|---|---|---|
+| `pdfv_<version>_amd64.deb` | Ubuntu 23.10+ / Debian 13+ (needs GTK ≥ 4.12) | `sudo apt install ./pdfv_<version>_amd64.deb` |
+| `pdfv-<version>-x86_64.AppImage` | most distros with glibc ≥ 2.38 (bundles GTK 4 and Poppler) | `chmod +x pdfv-*.AppImage && ./pdfv-*.AppImage` |
+| `pdfv-<version>-x86_64.tar.gz` | plain binary, desktop file and icon | unpack and run `./pdfv` |
+
+Read-aloud needs Microsoft's Edge TTS client on the system in every case: `pipx install edge-tts`
+(or `pip install edge-tts`). Installing a package does not make pdfv the default PDF app.
+
 ## Build
 ```sh
 sudo apt install libgtk-4-dev libpoppler-glib-dev libasound2-dev   # Ubuntu/Debian
@@ -103,3 +115,10 @@ Source layout (`src/`):
 - `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `highlights.rs` (highlight colors,
   coordinate math, deduplication), `store.rs` (settings, bookmarks, highlights), `pdf.rs` / `render.rs`
   (poppler helpers and render pool).
+
+Release packages (`.deb`, `.AppImage`, `.tar.gz` and checksums in `dist/`) are built with
+`scripts/package.sh`; it downloads `linuxdeploy` and its GTK plugin on first use.
+
+## License
+pdfv is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE)
+(GPL-3.0-or-later). It links against Poppler, which is GPL-licensed as well.

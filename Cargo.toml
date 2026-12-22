@@ -2,6 +2,9 @@
 name = "pdfv"
 version = "0.1.0"
 edition = "2024"
+description = "Fast, lightweight GTK 4 PDF viewer with read-aloud"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/usman619/pdf_viewer_rs"
 
 [dependencies]
 async-channel = "2.5.0"
