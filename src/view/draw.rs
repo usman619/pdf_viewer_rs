@@ -109,9 +109,13 @@ impl PdfView {
             }
             fill(*p, r, if Some(k) == st.cur_hit { &cur } else { &hit });
         }
-        let tts = gdk::RGBA::new(0.15, 0.75, 0.4, 0.28);
+        let tts = gdk::RGBA::new(0.15, 0.75, 0.4, 0.18);
         for (p, r) in &st.tts {
             fill(*p, r, &tts);
+        }
+        let word = gdk::RGBA::new(0.1, 0.7, 0.35, 0.45);
+        for (p, r) in &st.tts_word {
+            fill(*p, r, &word);
         }
         if let Some(sel) = &st.selection {
             let c = gdk::RGBA::new(0.2, 0.45, 0.95, 0.35);

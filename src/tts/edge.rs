@@ -46,27 +46,33 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn cache_paths(voice: &str, rate: i32, text: &str) -> (PathBuf, PathBuf) {
-    let key = format!("{voice}|{rate}|{text}");
+    // "w": clips made with word-level timing (older sentence-timed clips are not reused).
+    let key = format!("{voice}|{rate}|w|{text}");
     let name = format!("{:08x}{:04x}", crc32fast::hash(key.as_bytes()), text.len() & 0xffff);
     let d = cache_dir();
     (d.join(format!("{name}.mp3")), d.join(format!("{name}.srt")))
 }
 
-/// Error returned when Edge has nothing to say for a chunk (e.g. "…" or "•").
-/// Not a connection problem: the chunk is skipped silently.
-pub const NO_AUDIO: &str = "Edge TTS returned no audio for this text";
+/// Edge answered without audio. For real text this is a server-side hiccup:
+/// some voices (e.g. en-US-AndrewMultilingualNeural) do it for about half of
+/// all requests at times, so it is retried like any other failure. Only text
+/// with nothing speakable in it is skipped (see `speakable`).
+pub const NO_AUDIO: &str = "Edge TTS returned no audio";
 
 /// Attempts per chunk and the wait before each retry. Edge requests fail now
-/// and then (dropped WebSocket, brief Wi-Fi hiccup, server throttling); a
-/// quick retry almost always succeeds.
-const ATTEMPTS: u32 = 3;
-const RETRY_DELAYS_MS: [u64; 2] = [400, 1200];
+/// and then (dropped WebSocket, brief Wi-Fi hiccup, a busy voice); a quick
+/// retry almost always succeeds.
+const ATTEMPTS: u32 = 5;
+const RETRY_DELAYS_MS: [u64; 4] = [250, 600, 1200, 2000];
 /// Per-attempt limit; a healthy request takes ~1.5 s.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn synth(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Result<(), String> {
     if mp3.exists() {
         return Ok(()); // CRC cache hit
+    }
+    if !speakable(text) {
+        return Err(NO_AUDIO.into());
     }
     let mut last = String::new();
     for attempt in 0..ATTEMPTS {
@@ -75,7 +81,6 @@ pub fn synth(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Resu
         }
         match synth_edge(voice, rate, text, mp3, srt) {
             Ok(()) => return Ok(()),
-            Err(e) if e == NO_AUDIO => return Err(e),
             Err(e) => {
                 super::dbg(|| format!("edge-tts attempt {} failed: {e}", attempt + 1));
                 last = e;
@@ -85,19 +90,75 @@ pub fn synth(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Resu
     Err(last)
 }
 
+/// Text Edge can voice at all (letters or digits).
+pub fn speakable(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphanumeric())
+}
+
+/// Python helper that asks Edge for word-level timing (`boundary=WordBoundary`).
+/// The `edge-tts` command line only offers sentence timing, which makes the
+/// on-page highlight move in big steps.
+const WORD_HELPER: &str = r#"
+import sys, asyncio, edge_tts
+voice, rate, text, mp3, srt = sys.argv[1:6]
+async def main():
+    c = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+    sub = edge_tts.SubMaker()
+    with open(mp3, "wb") as f:
+        async for ch in c.stream():
+            if ch["type"] == "audio":
+                f.write(ch["data"])
+            elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
+                sub.feed(ch)
+    with open(srt, "w", encoding="utf-8") as f:
+        f.write(sub.get_srt())
+asyncio.run(main())
+"#;
+
+/// The Python interpreter edge-tts runs under (from its `#!` line).
+fn edge_python() -> Option<&'static PathBuf> {
+    static PY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PY.get_or_init(|| {
+        let bin = edge_tts_bin()?;
+        let head = std::fs::read(bin).ok()?;
+        let line = head.split(|&b| b == b'\n').next()?;
+        let line = std::str::from_utf8(line).ok()?.strip_prefix("#!")?.trim();
+        let py = PathBuf::from(line.split_whitespace().next()?);
+        (py.is_file() && py.file_name()?.to_string_lossy().starts_with("python")).then_some(py)
+    })
+    .as_ref()
+}
+
+/// Set once the word-timing helper fails for a reason other than Edge itself
+/// (e.g. an old edge-tts without `boundary=`); the CLI is used from then on.
+static HELPER_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
     let bin = edge_tts_bin().ok_or("edge-tts not found")?;
     std::fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
     let tmp_mp3 = mp3.with_extension("mp3.part");
     let tmp_srt = srt.with_extension("srt.part");
-    let mut child = Command::new(bin)
-        .arg(format!("--voice={voice}"))
-        .arg(format!("--rate={rate:+}%"))
-        .arg(format!("--text={text}"))
-        .arg("--write-media")
-        .arg(&tmp_mp3)
-        .arg("--write-subtitles")
-        .arg(&tmp_srt)
+    let helper = edge_python().filter(|_| !HELPER_BROKEN.load(Ordering::Relaxed));
+    let mut cmd = match helper {
+        Some(py) => {
+            let mut c = Command::new(py);
+            c.arg("-c").arg(WORD_HELPER).arg(voice).arg(format!("{rate:+}%")).arg(text).arg(&tmp_mp3).arg(&tmp_srt);
+            c
+        }
+        None => {
+            let mut c = Command::new(bin);
+            c.arg(format!("--voice={voice}"))
+                .arg(format!("--rate={rate:+}%"))
+                .arg(format!("--text={text}"))
+                .arg("--write-media")
+                .arg(&tmp_mp3)
+                .arg("--write-subtitles")
+                .arg(&tmp_srt);
+            c
+        }
+    };
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -126,6 +187,10 @@ fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Res
         let _ = std::fs::remove_file(&tmp_srt);
         if err.contains("NoAudioReceived") {
             return Err(NO_AUDIO.into());
+        }
+        if helper.is_some() && (err.contains("TypeError") || err.contains("ImportError") || err.contains("AttributeError")) {
+            super::dbg(|| format!("word-timing helper unusable, using the edge-tts CLI: {err}"));
+            HELPER_BROKEN.store(true, Ordering::Relaxed);
         }
         let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error").to_string();
         return Err(format!("Edge TTS failed: {line}"));
@@ -173,16 +238,24 @@ pub fn map_cues(ch: &Chunk, cues: &[(i64, i64, String)]) -> Vec<Cue> {
         .collect();
     let mut out = vec![];
     let mut cursor = 0;
+    // Search only a little past the expected position (plus whatever earlier
+    // cues failed to match), so a common word like "the" that Edge spelled
+    // differently cannot drag the highlight far ahead.
+    let mut slack = 0;
     for (a, b, text) in cues {
         let q: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
         if q.is_empty() || q.len() > alnum.len() {
             continue;
         }
-        let found = (cursor..=alnum.len() - q.len()).find(|&s| q.iter().enumerate().all(|(k, c)| alnum[s + k].0 == *c));
+        let last = (alnum.len() - q.len()).min(cursor + 24 + slack);
+        let found = (cursor..=last).find(|&s| q.iter().enumerate().all(|(k, c)| alnum[s + k].0 == *c));
         if let Some(s) = found {
             let e = s + q.len() - 1;
             out.push(Cue { start: *a as f64 / 1e6, end: *b as f64 / 1e6, range: (alnum[s].1, alnum[e].1 + 1) });
             cursor = e + 1;
+            slack = 0;
+        } else {
+            slack += q.len() + 8;
         }
     }
     out
@@ -237,6 +310,17 @@ mod tests {
         assert_eq!(cues[0].range, (0, 11));
         assert_eq!(cues[1].range, (13, 24));
         assert!((cues[1].start - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn maps_word_cues_and_does_not_jump_ahead() {
+        let ch = chunk("The cat saw the dog. Then the bird sang.");
+        let srt = "1\n00:00:00,000 --> 00:00:00,300\nThe\n\n2\n00:00:00,300 --> 00:00:00,600\nkat\n\n3\n00:00:00,600 --> 00:00:00,900\nsaw\n\n4\n00:00:00,900 --> 00:00:01,200\nthe\n";
+        let cues = map_cues(&ch, &parse_srt(srt));
+        // "kat" does not match; "saw" and the second "the" still land right.
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[1].range, (8, 11));
+        assert_eq!(cues[2].range, (12, 15));
     }
 
     #[test]

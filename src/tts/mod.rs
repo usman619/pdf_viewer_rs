@@ -20,9 +20,9 @@ mod offline;
 mod text;
 
 pub use self::edge::prune_cache;
-use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, synth, Cue, NO_AUDIO};
+use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, speakable, synth, Cue, NO_AUDIO};
 use self::offline::{available_offline, cache_path as offline_cache_path, synth as synth_offline, synthesize_cues};
-use self::text::{chunk_page, chunk_selection, margin_signatures, mask_margins, nearest_char, rects_for, Chunk, PageText};
+use self::text::{chunk_page, chunk_selection, margin_signatures, mask_margins, nearest_char, rects_for, sentence_around, Chunk, PageText};
 use crate::audio::{self, Pcm, Player};
 use crate::pdf::{self, RectF};
 use crate::view::PdfView;
@@ -610,12 +610,15 @@ impl Tts {
                 return;
             }
             st.inflight.remove(&idx);
-            dbg(|| format!("ready #{idx} ok={}", res.is_ok()));
+            dbg(|| format!("ready #{idx} ok={} {:?}", res.is_ok(), res.as_ref().err()));
             match res {
                 Ok((pcm, subs, _engine_label)) => {
                     if let Some(ch) = st.chunks.get(idx) {
                         let cues = if !subs.is_empty() {
-                            map_cues(ch, &parse_srt(&subs))
+                            let raw = parse_srt(&subs);
+                            let cues = map_cues(ch, &raw);
+                            dbg(|| format!("cues #{idx}: {}/{} mapped", cues.len(), raw.len()));
+                            cues
                         } else {
                             let dur = pcm.samples.len() as f64 / out_rate.max(1) as f64;
                             synthesize_cues(ch, dur)
@@ -623,7 +626,7 @@ impl Tts {
                         st.audio.insert(idx, Rc::new(Audio { pcm, cues }));
                     }
                 }
-                Err(e) if e == NO_AUDIO => {
+                Err(e) if e == NO_AUDIO && !st.chunks.get(idx).is_some_and(|c| speakable(&c.text)) => {
                     st.skipped.insert(idx); // nothing speakable: skip silently
                 }
                 Err(e) if st.use_offline => {
@@ -655,7 +658,13 @@ impl Tts {
                 p.set_paused(true);
             }
             // The raw edge-tts error is in the PDFV_DEBUG log; keep the UI short.
-            let why = if e.contains("timed out") { "Edge TTS timed out" } else { "Can't reach Edge TTS" };
+            let why = if e.contains("timed out") {
+                "Edge TTS timed out".to_string()
+            } else if e == NO_AUDIO {
+                format!("The {} voice isn't responding (try another voice)", self.st.borrow().voice)
+            } else {
+                "Can't reach Edge TTS".to_string()
+            };
             self.status(Status::Error(format!("{why} — press play to retry")));
             return;
         }
@@ -672,7 +681,7 @@ impl Tts {
         };
         let mut status = None;
         let mut pos_update: Option<(i32, usize)> = None;
-        let mut show: Option<(i32, Vec<RectF>)> = None;
+        let mut show: Option<(i32, Vec<RectF>, Vec<RectF>)> = None;
         let mut finished = false;
         {
             let mut st = self.st.borrow_mut();
@@ -694,7 +703,8 @@ impl Tts {
                             }
                         }
                     }
-                    // Highlight the sentence being spoken (or the whole chunk).
+                    // Highlight the word being spoken inside its sentence. Edge
+                    // gives word timings; between words the last one stays lit.
                     if !st.selection_only
                         && let (Some(a), Some(ch)) = (st.audio.get(&id).cloned(), st.chunks.get(id))
                     {
@@ -702,9 +712,12 @@ impl Tts {
                         let cue = a.cues.iter().position(|c| t >= c.start && t < c.end);
                         let key = (id, cue.map(|c| c + 1).unwrap_or(0));
                         if st.last_cue != Some(key) && (cue.is_some() || st.shown_chunk != Some(id)) {
-                            let (s, e) = cue.map(|c| a.cues[c].range).unwrap_or((0, ch.map.len()));
+                            let word = cue.map(|c| a.cues[c].range);
+                            let sent = sentence_around(&ch.text, word.unwrap_or((0, 0)));
                             if let Some(pt) = st.pages.get(&page).cloned() {
-                                show = Some((page, rects_for(ch, &pt, s, e)));
+                                let srs = rects_for(ch, &pt, sent.0, sent.1);
+                                let wrs = word.map(|(s, e)| rects_for(ch, &pt, s, e)).unwrap_or_default();
+                                show = Some((page, srs, wrs));
                             }
                             st.last_cue = Some(key);
                             st.shown_chunk = Some(id);
@@ -736,19 +749,83 @@ impl Tts {
         if let Some(s) = status {
             self.status(s);
         }
-        if let Some((page, rects)) = show.filter(|(_, r)| !r.is_empty()) {
-            self.show(page, rects);
+        if let Some((page, sent, word)) = show.filter(|(_, s, w)| !s.is_empty() || !w.is_empty()) {
+            self.show(page, sent, word);
         }
         self.ensure_chunks();
         self.pump();
     }
 
-    fn show(&self, page: i32, rects: Vec<RectF>) {
+    fn show(&self, page: i32, sentence: Vec<RectF>, word: Vec<RectF>) {
         let follow = self.st.borrow().follow;
         let view = self.view.borrow().clone();
-        if let Some(first) = rects.iter().copied().reduce(|a, b| a.union(&b)).filter(|_| follow) {
-            view.ensure_visible(page, first);
+        // Follow the word (falls back to the sentence before the first word).
+        let target = if word.is_empty() { &sentence } else { &word };
+        if let Some(r) = target.iter().copied().reduce(|a, b| a.union(&b)).filter(|_| follow) {
+            view.ensure_visible(page, r);
         }
-        view.set_tts(rects.into_iter().map(|r| (page, r)).collect());
+        let tag = |v: Vec<RectF>| v.into_iter().map(|r| (page, r)).collect();
+        view.set_tts_word(tag(sentence), tag(word));
+    }
+}
+
+/// Tracking probe on a real PDF (needs network + edge-tts):
+/// `PDFV_TRACK_PDF=file.pdf cargo test --release track_probe -- --ignored --nocapture`
+#[cfg(test)]
+mod track_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn track_probe() {
+        let Some(path) = std::env::var_os("PDFV_TRACK_PDF") else { return };
+        let pages: i32 = std::env::var("PDFV_TRACK_PAGES").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        let uri = glib::filename_to_uri(std::path::Path::new(&path), None).unwrap();
+        let doc = poppler::Document::from_file(&uri, None).unwrap();
+        for page in 0..pages.min(doc.n_pages()) {
+            let pg = doc.page(page).unwrap();
+            let chars: Vec<char> = pg.text().map(|t| t.chars().collect()).unwrap_or_default();
+            let rects = pdf::text_layout(&pg);
+            println!("== page {} chars={} rects={}", page + 1, chars.len(), rects.len());
+            let pt = PageText { chars, rects, height: pg.size().1 };
+            let chunks = chunk_page(&pt, page, 0, page == 0, None);
+            let mut last_y = 0.0f64;
+            for (i, ch) in chunks.iter().enumerate() {
+                let voice = std::env::var("PDFV_TRACK_VOICE").unwrap_or("en-US-AndrewMultilingualNeural".into());
+                let (mp3, srt) = cache_paths(&voice, 40, &ch.text);
+                if let Err(e) = synth(&voice, 40, &ch.text, &mp3, &srt) {
+                    println!("  #{i} synth error {e}");
+                    continue;
+                }
+                if let Err(e) = audio::load_clip(&mp3, 48000) {
+                    println!("  #{i} DECODE ERROR {e} ({} bytes) {:?}", std::fs::metadata(&mp3).map(|m| m.len()).unwrap_or(0), mp3);
+                }
+                let raw = parse_srt(&std::fs::read_to_string(&srt).unwrap_or_default());
+                let cues = map_cues(ch, &raw);
+                let flag = if cues.len() < raw.len() { "  <-- UNMAPPED" } else { "" };
+                println!("  #{i} cues {}/{}{flag}  text={:?}", cues.len(), raw.len(), ch.text.chars().take(90).collect::<String>());
+                if cues.len() < raw.len() {
+                    for (_, _, t) in &raw {
+                        println!("      srt {t:?}");
+                    }
+                }
+                for c in &cues {
+                    let rs = rects_for(ch, &pt, c.range.0, c.range.1);
+                    let (y0, y1) = rs.iter().fold((f64::MAX, f64::MIN), |a, r| (a.0.min(r.y1), a.1.max(r.y2)));
+                    let spoken: String = ch.text.chars().skip(c.range.0).take(c.range.1 - c.range.0).collect();
+                    let tall = if y0 < last_y - 30.0 {
+                        "  <-- JUMP UP"
+                    } else if y0 > last_y + 150.0 {
+                        "  <-- JUMP DOWN"
+                    } else if y1 - y0 > 80.0 {
+                        "  <-- TALL"
+                    } else {
+                        ""
+                    };
+                    last_y = y0;
+                    println!("      cue {:5.2}-{:5.2}s y {:4.0}-{:4.0} boxes={}{tall} {:?}", c.start, c.end, y0, y1, rs.len(), spoken.chars().take(60).collect::<String>());
+                }
+            }
+        }
     }
 }

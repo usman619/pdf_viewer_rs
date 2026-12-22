@@ -110,6 +110,8 @@ pub struct State {
     highlights: Vec<ViewHighlight>,
     selection: Option<Selection>,
     tts: Vec<(i32, RectF)>,
+    /// The word being spoken, drawn on top of `tts` (the sentence).
+    tts_word: Vec<(i32, RectF)>,
     links: HashMap<i32, Rc<Vec<Link>>>,
     restore: Option<(i32, f64)>,
     cur_page: i32,
@@ -171,6 +173,7 @@ impl Default for State {
             highlights: vec![],
             selection: None,
             tts: vec![],
+            tts_word: vec![],
             links: HashMap::new(),
             restore: None,
             cur_page: -1,
@@ -385,6 +388,7 @@ impl PdfView {
             st.highlights.clear();
             st.selection = None;
             st.tts.clear();
+            st.tts_word.clear();
             st.cur_page = -1;
             st.target = None;
             st.restore = restore;
@@ -1075,7 +1079,22 @@ impl PdfView {
     }
 
     pub fn set_tts(&self, rects: Vec<(i32, RectF)>) {
-        self.st_mut().tts = rects;
+        let mut st = self.st_mut();
+        st.tts = rects;
+        st.tts_word.clear();
+        drop(st);
+        self.queue_draw();
+    }
+
+    /// Read-aloud highlight: the current sentence (light) and word (strong).
+    pub fn set_tts_word(&self, sentence: Vec<(i32, RectF)>, word: Vec<(i32, RectF)>) {
+        let mut st = self.st_mut();
+        if st.tts == sentence && st.tts_word == word {
+            return;
+        }
+        st.tts = sentence;
+        st.tts_word = word;
+        drop(st);
         self.queue_draw();
     }
 

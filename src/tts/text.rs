@@ -93,6 +93,13 @@ pub fn chunk_page(pt: &PageText, page: i32, start: usize, first: bool, skip: Opt
                 space = true;
             }
         } else if !c.is_control() && c != '\u{fffd}' {
+            // Table cells / diagram labels often follow each other in the
+            // text with no separator ("1Reasoning and actingReAct"): split
+            // where the glyphs are far apart or on another line.
+            if !space && has_rects && i > start && !chars[i - 1].is_whitespace() && glyph_gap(&pt.rects[i - 1], &pt.rects[i]) {
+                cv.push(' ');
+                map.push(i);
+            }
             cv.push(c);
             map.push(i);
             space = false;
@@ -206,6 +213,44 @@ fn is_page_number(text: &str) -> bool {
     }
 }
 
+/// Two consecutive glyphs that are visibly separate words: a horizontal gap
+/// wider than ~0.6 em, a jump backwards, or a different line.
+fn glyph_gap(a: &RectF, b: &RectF) -> bool {
+    let h = (a.y2 - a.y1).max(b.y2 - b.y1);
+    if h <= 0.0 {
+        return false;
+    }
+    let other_line = (a.y1 - b.y1).abs() > h * 0.6;
+    other_line || b.x1 - a.x2 > h * 0.6 || b.x2 < a.x1 - h * 0.3
+}
+
+/// The sentence(s) of `text` covering the char range `r` (a spoken word, or a
+/// whole cue when only sentence timing is available). A sentence ends at
+/// . ! ? followed by a space and an upper-case letter, digit, bullet or quote,
+/// so "et al., 2023" and "e.g. this" do not split.
+pub fn sentence_around(text: &str, r: (usize, usize)) -> (usize, usize) {
+    let cv: Vec<char> = text.chars().collect();
+    let n = cv.len();
+    let is_end = |i: usize| {
+        ".!?".contains(cv[i])
+            && cv.get(i + 1).is_some_and(|c| c.is_whitespace())
+            && cv[i + 1..].iter().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_uppercase() || c.is_ascii_digit() || "•\"“‘(".contains(*c))
+    };
+    let (a, b) = (r.0.min(n), r.1.max(r.0).min(n));
+    let mut start = a;
+    while start > 0 && !is_end(start - 1) {
+        start -= 1;
+    }
+    while start < n && cv[start].is_whitespace() {
+        start += 1;
+    }
+    let mut end = b.max(start);
+    while end < n && !is_end(end) {
+        end += 1;
+    }
+    ((start).min(n), (end + 1).min(n))
+}
+
 /// Merge per-character boxes of a chunk range into line boxes.
 pub fn rects_for(ch: &Chunk, pt: &PageText, a: usize, b: usize) -> Vec<RectF> {
     let mut out: Vec<RectF> = vec![];
@@ -250,6 +295,28 @@ pub fn margin_signatures(pt: &PageText) -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentence_around_finds_the_spoken_sentence() {
+        let t = "First one here. Yao et al., 2023 says e.g. this works. Third? 4 items follow.";
+        let sent = |w: &str| {
+            let a = t.find(w).unwrap();
+            let r = sentence_around(t, (a, a + w.len()));
+            t[r.0..r.1].to_string()
+        };
+        assert_eq!(sent("one"), "First one here.");
+        // "et al., 2023" and "e.g. this" do not end the sentence.
+        assert_eq!(sent("works"), "Yao et al., 2023 says e.g. this works.");
+        assert_eq!(sent("Yao"), "Yao et al., 2023 says e.g. this works.");
+        assert_eq!(sent("Third"), "Third?");
+        assert_eq!(sent("follow"), "4 items follow.");
+        // Before the first word: the first sentence.
+        assert_eq!(sentence_around(t, (0, 0)), (0, 15));
+        // A cue spanning two sentences covers both.
+        let a = t.find("here").unwrap();
+        let b = t.find("Yao").unwrap() + 3;
+        assert_eq!(&t[sentence_around(t, (a, b)).0..sentence_around(t, (a, b)).1], "First one here. Yao et al., 2023 says e.g. this works.");
+    }
 
     /// Lay `lines` out on a fake 600-pt-high page, 10 pt per char, `y0` = first line top.
     fn page(lines: &[(&str, f64)]) -> PageText {
@@ -374,5 +441,26 @@ mod tests {
         let joined: String = chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
         assert!(joined.contains("example world."));
         assert!(joined.contains("Second sentence here."));
+    }
+}
+
+#[cfg(test)]
+mod gap_probe {
+    use super::*;
+    /// `PDFV_TRACK_PDF=file.pdf cargo test --release gap_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gap_probe() {
+        let Some(path) = std::env::var_os("PDFV_TRACK_PDF") else { return };
+        let uri = gtk::glib::filename_to_uri(std::path::Path::new(&path), None).unwrap();
+        let doc = poppler::Document::from_file(&uri, None).unwrap();
+        for page in 0..doc.n_pages() {
+            let pg = doc.page(page).unwrap();
+            let chars: Vec<char> = pg.text().map(|t| t.chars().collect()).unwrap_or_default();
+            let pt = PageText { chars, rects: crate::pdf::text_layout(&pg), height: pg.size().1 };
+            for ch in chunk_page(&pt, page, 0, false, None) {
+                println!("p{} {}", page + 1, ch.text);
+            }
+        }
     }
 }

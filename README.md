@@ -48,7 +48,7 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
     audio stream** with natural pauses (~0.15 s between sentences, ~0.33 s after paragraphs). There's no
     per-sentence player start-up, which matters most on Bluetooth headsets;
   - audio is cached on disk under a **CRC32** key of engine + voice + speed + text, so replaying or going back is instant;
-  - the sentence being spoken is highlighted (timing from Edge subtitles, or synthesized from sentence length offline); **Follow** (Ctrl+Shift+L)
+  - the word being spoken is highlighted inside a lightly shaded sentence (word timing from Edge via a small Python helper using the installed `edge_tts` package; falls back to sentence timing with an old edge-tts, or timing synthesized from sentence length offline); **Follow** (Ctrl+Shift+L)
     turns auto-scroll to the spoken text on or off;
   - the last spoken position is remembered per document and offered via **Resume** in the read-aloud bar;
   - voice and speed can be changed from the read-aloud bar (speaker button in the header).
@@ -80,6 +80,8 @@ You can override this with `PDFV_EDGE_TTS=/path/to/edge-tts`. The web search eng
 ## Development
 ```sh
 cargo test --release                 # unit tests (text chunking, header/footer detection, layout, store, caches)
+PDFV_TRACK_PDF=file.pdf cargo test --release track_probe -- --ignored --nocapture  # read-aloud tracking probe (network)
+PDFV_TRACK_PDF=file.pdf cargo test --release gap_probe -- --ignored --nocapture    # print the speakable chunks of a PDF
 cargo clippy --release --all-targets # should report no warnings
 scripts/stress.sh file.pdf 25        # X11 only: launch + synthetic scroll/zoom, fails on any crash (needs xdotool)
 PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnostics on stderr
