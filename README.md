@@ -39,7 +39,7 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   - **Brightness & contrast** sliders in the View & Comfort popover, applied at draw time via a GPU color
     matrix with no page re-rendering;
   - **Auto-crop blank margins** (`Ctrl+Shift+M`), detected off the UI thread and remembered per document.
-- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices and automatic **offline fallback** (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`):
+- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices. A failed Edge request is retried (3 attempts); if Edge stays unreachable, reading pauses at that sentence and play retries it — the voice never changes behind your back. An offline voice (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`) is used only when `edge-tts` is not installed at all:
   - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
     (detected from the page layout); the first chunk is short so speech starts quickly;
   - upcoming chunks are synthesized in parallel while the current one plays;

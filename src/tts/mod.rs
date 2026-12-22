@@ -20,7 +20,7 @@ mod offline;
 mod text;
 
 pub use self::edge::prune_cache;
-use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, synth, Cue};
+use self::edge::{cache_paths, edge_tts_bin, map_cues, parse_srt, synth, Cue, NO_AUDIO};
 use self::offline::{available_offline, cache_path as offline_cache_path, synth as synth_offline, synthesize_cues};
 use self::text::{chunk_page, chunk_selection, margin_signatures, mask_margins, nearest_char, rects_for, Chunk, PageText};
 use crate::audio::{self, Pcm, Player};
@@ -114,6 +114,8 @@ struct St {
     selection_rects: Vec<(i32, RectF)>,
     /// True once Edge is unavailable or failed during this session and we fell back to offline TTS.
     use_offline: bool,
+    /// Edge failed after retries: hold off further requests until play is pressed.
+    edge_down: bool,
     engine_label: Option<&'static str>,
 }
 
@@ -415,19 +417,25 @@ impl Tts {
         self.st.borrow_mut().poll = Some(id);
     }
 
-    pub fn toggle_pause(&self) {
+    pub fn toggle_pause(self: &Rc<Self>) {
         let (paused, page, engine) = {
             let mut st = self.st.borrow_mut();
             if !st.active {
                 return;
             }
             st.paused = !st.paused;
+            if !st.paused {
+                st.edge_down = false;
+            }
             (st.paused, st.chunks.get(st.cur).map(|c| c.page).unwrap_or(0), st.engine_label)
         };
         if let Some(p) = self.player.borrow().as_ref() {
             p.set_paused(paused);
         }
         self.status(if paused { Status::Paused } else { Status::Playing(page, engine) });
+        if !paused {
+            self.pump(); // retry anything that failed while the network was down
+        }
     }
 
     pub fn stop(&self) {
@@ -447,6 +455,7 @@ impl Tts {
             st.selection_only = false;
             st.selection_rects.clear();
             st.use_offline = false;
+            st.edge_down = false;
             st.engine_label = None;
             if let Some(id) = st.poll.take() {
                 id.remove();
@@ -468,6 +477,7 @@ impl Tts {
             }
             st.cur = (st.cur as i64 + delta).max(0) as usize;
             st.feed = st.cur;
+            st.edge_down = false;
             st.buffering = true;
             st.shown_chunk = None;
         }
@@ -488,6 +498,7 @@ impl Tts {
             st.audio.clear();
             st.inflight.clear();
             st.feed = st.cur;
+            st.edge_down = false;
             st.buffering = true;
             st.shown_chunk = None;
         }
@@ -527,7 +538,7 @@ impl Tts {
         let out_rate = self.out_rate();
         {
             let mut st = self.st.borrow_mut();
-            if !st.active {
+            if !st.active || st.edge_down {
                 return;
             }
             let end = (st.cur + PREFETCH).min(st.chunks.len());
@@ -555,21 +566,13 @@ impl Tts {
                     let r = if use_offline {
                         run_offline()
                     } else {
-                        match synth(&voice, rate, &text, &mp3, &srt).and_then(|_| {
+                        // Edge only: never switch to the offline voice behind the
+                        // user's back (it is used only when edge-tts is missing).
+                        synth(&voice, rate, &text, &mp3, &srt).and_then(|_| {
                             let pcm = audio::load_clip(&mp3, out_rate)?;
                             let subs = std::fs::read_to_string(&srt).unwrap_or_default();
                             Ok((Arc::new(pcm), subs, None))
-                        }) {
-                            Ok(v) => Ok(v),
-                            Err(edge_err) => {
-                                if available_offline().is_some() {
-                                    dbg(|| format!("edge-tts failed ({edge_err}), falling back to offline voice"));
-                                    run_offline().map_err(|_| edge_err)
-                                } else {
-                                    Err(edge_err)
-                                }
-                            }
-                        }
+                        })
                     };
                     let _ = tx.send_blocking((generation, i, r));
                 });
@@ -600,6 +603,7 @@ impl Tts {
     fn on_synth(self: &Rc<Self>, generation: u64, idx: usize, res: Result<(Arc<Pcm>, String, Option<&'static str>), String>) {
         let out_rate = self.out_rate();
         let mut err = None;
+        let mut net_err = None;
         {
             let mut st = self.st.borrow_mut();
             if generation != st.generation {
@@ -608,11 +612,7 @@ impl Tts {
             st.inflight.remove(&idx);
             dbg(|| format!("ready #{idx} ok={}", res.is_ok()));
             match res {
-                Ok((pcm, subs, engine_label)) => {
-                    if let Some(label) = engine_label {
-                        st.use_offline = true;
-                        st.engine_label = Some(label);
-                    }
+                Ok((pcm, subs, _engine_label)) => {
                     if let Some(ch) = st.chunks.get(idx) {
                         let cues = if !subs.is_empty() {
                             map_cues(ch, &parse_srt(&subs))
@@ -623,18 +623,41 @@ impl Tts {
                         st.audio.insert(idx, Rc::new(Audio { pcm, cues }));
                     }
                 }
-                Err(e) => {
+                Err(e) if e == NO_AUDIO => {
+                    st.skipped.insert(idx); // nothing speakable: skip silently
+                }
+                Err(e) if st.use_offline => {
                     let n = st.failures.entry(idx).or_insert(0);
                     *n += 1;
                     if *n >= 2 {
                         err = Some(e);
-                        st.skipped.insert(idx); // give up on this chunk, keep reading
+                        st.skipped.insert(idx);
+                    }
+                }
+                Err(e) => {
+                    // Edge failed even after retries (network down?). Pause at
+                    // this sentence instead of skipping text or changing voice;
+                    // pressing play retries it.
+                    dbg(|| format!("edge-tts gave up on #{idx}: {e}"));
+                    if !st.edge_down {
+                        st.edge_down = true;
+                        st.paused = true;
+                        net_err = Some(e);
                     }
                 }
             }
         }
         if let Some(e) = err {
             self.status(Status::Error(e));
+        }
+        if let Some(e) = net_err {
+            if let Some(p) = self.player.borrow().as_ref() {
+                p.set_paused(true);
+            }
+            // The raw edge-tts error is in the PDFV_DEBUG log; keep the UI short.
+            let why = if e.contains("timed out") { "Edge TTS timed out" } else { "Can't reach Edge TTS" };
+            self.status(Status::Error(format!("{why} — press play to retry")));
+            return;
         }
         self.ensure_chunks();
         self.pump();
@@ -694,7 +717,7 @@ impl Tts {
                     let more_pages = !st.selection_only && st.doc.as_ref().is_some_and(|d| st.next_page < d.n_pages());
                     if next >= st.chunks.len() && !more_pages && st.inflight.is_empty() {
                         finished = true;
-                    } else if !st.buffering {
+                    } else if !st.buffering && !st.paused {
                         st.buffering = true;
                         st.cur = next;
                         dbg(|| "buffering".into());

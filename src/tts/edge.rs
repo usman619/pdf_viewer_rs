@@ -52,11 +52,37 @@ pub fn cache_paths(voice: &str, rate: i32, text: &str) -> (PathBuf, PathBuf) {
     (d.join(format!("{name}.mp3")), d.join(format!("{name}.srt")))
 }
 
+/// Error returned when Edge has nothing to say for a chunk (e.g. "…" or "•").
+/// Not a connection problem: the chunk is skipped silently.
+pub const NO_AUDIO: &str = "Edge TTS returned no audio for this text";
+
+/// Attempts per chunk and the wait before each retry. Edge requests fail now
+/// and then (dropped WebSocket, brief Wi-Fi hiccup, server throttling); a
+/// quick retry almost always succeeds.
+const ATTEMPTS: u32 = 3;
+const RETRY_DELAYS_MS: [u64; 2] = [400, 1200];
+/// Per-attempt limit; a healthy request takes ~1.5 s.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub fn synth(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Result<(), String> {
     if mp3.exists() {
         return Ok(()); // CRC cache hit
     }
-    synth_edge(voice, rate, text, mp3, srt)
+    let mut last = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[(attempt - 1) as usize]));
+        }
+        match synth_edge(voice, rate, text, mp3, srt) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == NO_AUDIO => return Err(e),
+            Err(e) => {
+                super::dbg(|| format!("edge-tts attempt {} failed: {e}", attempt + 1));
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 
 fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Result<(), String> {
@@ -82,10 +108,10 @@ fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Res
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if t0.elapsed() > Duration::from_secs(40) {
+        if t0.elapsed() > ATTEMPT_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Edge TTS timed out (network?)".into());
+            return Err("Edge TTS timed out".into());
         }
         std::thread::sleep(Duration::from_millis(30));
     };
@@ -98,6 +124,9 @@ fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Res
         }
         let _ = std::fs::remove_file(&tmp_mp3);
         let _ = std::fs::remove_file(&tmp_srt);
+        if err.contains("NoAudioReceived") {
+            return Err(NO_AUDIO.into());
+        }
         let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error").to_string();
         return Err(format!("Edge TTS failed: {line}"));
     }
