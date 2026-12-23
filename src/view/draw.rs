@@ -3,7 +3,6 @@
 use super::*;
 
 impl PdfView {
-
     pub(super) fn draw(&self, sn: &gtk::Snapshot) {
         let _t = Timer::new("draw");
         let (sx, sy) = self.scroll_pos();
@@ -102,8 +101,9 @@ impl PdfView {
         let hit = gdk::RGBA::new(1.0, 0.55, 0.0, 0.30);
         let cur = gdk::RGBA::new(1.0, 0.3, 0.0, 0.55);
         // Hits are sorted by page; only scan the visible slice.
-        let lo = st.hits.partition_point(|h| h.0 < first);
-        for (k, (p, r)) in st.hits.iter().enumerate().skip(lo) {
+        let hits = st.hits.borrow();
+        let lo = hits.partition_point(|h| h.0 < first);
+        for (k, (p, r)) in hits.iter().enumerate().skip(lo) {
             if *p > last {
                 break;
             }

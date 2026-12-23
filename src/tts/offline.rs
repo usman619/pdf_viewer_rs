@@ -41,16 +41,9 @@ impl OfflineBackend {
     }
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&path) {
-            let p = d.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 /// Find the first `.onnx` voice model under `dir` (checking `dir` and immediate subdirectories).
@@ -150,7 +143,8 @@ pub fn synth(backend: &OfflineBackend, rate: i32, text: &str, wav: &Path) -> Res
     std::fs::rename(&tmp, wav).map_err(|e| e.to_string())
 }
 
-fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration, name: &str) -> Result<std::process::ExitStatus, String> {
+/// Wait for a synthesizer process, killing it after `timeout`.
+pub fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration, name: &str) -> Result<std::process::ExitStatus, String> {
     let t0 = Instant::now();
     loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {

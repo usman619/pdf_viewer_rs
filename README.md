@@ -1,10 +1,10 @@
 # pdfv — a small, fast PDF viewer for Linux
 
-GTK4 + Poppler, written in Rust. Single ~1 MB binary.
+GTK4 + Poppler, written in Rust. Single ~2 MB binary.
 
 ## Features
 - **Smooth scrolling**: mouse wheel is animated; touchpads get native kinetic scrolling. Pages are
-  rendered on background threads into GPU textures, and only visible pages (±1) are kept.
+  rendered on background threads into GPU textures, and only pages near the visible ones are kept, within a fixed memory budget.
 - **Zoom**: Ctrl+wheel, pinch, Ctrl +/-, Ctrl+0 (fit width), Ctrl+Alt+0 (100%). Zoom stays anchored at the pointer.
   While you zoom, existing textures are scaled, then re-rendered sharp once you stop.
 - **Tabs & recent files**: open several PDFs in one window (`Ctrl+T` new tab, `Ctrl+O` open in new tab,
@@ -17,21 +17,21 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   - **Rotate pages** 90° clockwise/counterclockwise (`Ctrl+R` / `Ctrl+Shift+R`), remembered per document;
   - **Back / forward jump history** (`Alt+Left` / `Alt+Right` and header buttons) for links, contents,
     bookmarks, highlights, thumbnails, search hits and page jumps (not ordinary scrolling).
-- **Sidebar** (F9): table of contents, bookmarks, highlights, lazy **page thumbnail strip**, and clickable
+- **Sidebar** (F9): table of contents (with the section you are reading marked), bookmarks, highlights, lazy **page thumbnail strip**, and clickable
   **Search Results**.
 - **Find** (Ctrl+F): runs on a background thread starting at the current page, with case, whole-word,
   and **regular expression** (`.*`) options, Enter / Shift+Enter to move between matches, and a clickable
   Search Results list in the sidebar with page numbers and context snippets.
-- **Select text** with the mouse; Ctrl+C copies, **Ctrl+H highlights** (in Yellow, Green, Blue, Pink, or Orange —
+- **Select text** with the mouse (double-click for a word, triple-click for a line); Ctrl+C copies, **Ctrl+H highlights** (in Yellow, Green, Blue, Pink, or Orange —
   pick the color from the sidebar or context menu, change colors and attach notes to existing highlights),
   Ctrl+E **searches the web**, Ctrl+F5 **reads the selection aloud**. Right-click for the context menu.
-  Links in the PDF are clickable.
+  Links in the PDF are clickable and show where they lead when you point at them.
 - **Standard PDF highlight annotations**: existing highlight annotations (with their colors and notes) are read
   from opened PDFs into the sidebar without duplicating ones `pdfv` created, and **Save Copy with Highlights…**
   (Ctrl+Shift+S) writes a copy containing your highlights as standard PDF annotations visible in other viewers
   (Evince, Okular, Acrobat) without overwriting the original file.
 - **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position, rotation, crop and zoom are remembered per
-  document in `~/.local/share/pdfv/state.json`.
+  document in `~/.local/share/pdfv/state.json`, along with the window size and sidebar width.
 - **Reading comfort**:
   - **Themes** (`Ctrl+I` cycles Light / Sepia / Dark, or choose **Auto (System)** / Light / Sepia / Dark from
     the menu or popover). Dark mode inverts with hue rotation so images and colored links keep their colors;
@@ -39,7 +39,7 @@ GTK4 + Poppler, written in Rust. Single ~1 MB binary.
   - **Brightness & contrast** sliders in the View & Comfort popover, applied at draw time via a GPU color
     matrix with no page re-rendering;
   - **Auto-crop blank margins** (`Ctrl+Shift+M`), detected off the UI thread and remembered per document.
-- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices. A failed Edge request is retried (3 attempts); if Edge stays unreachable, reading pauses at that sentence and play retries it — the voice never changes behind your back. An offline voice (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`) is used only when `edge-tts` is not installed at all:
+- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices. A failed Edge request is retried (5 attempts); if Edge stays unreachable, reading pauses at that sentence and play retries it — the voice never changes behind your back. An offline voice (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`) is used only when `edge-tts` is not installed at all:
   - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
     (detected from the page layout); the first chunk is short so speech starts quickly;
   - upcoming chunks are synthesized in parallel while the current one plays;
@@ -105,7 +105,7 @@ Source layout (`src/`):
   (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
   highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `thumbs.rs` (lazy page
   thumbnail strip), `comfort.rs` (layout & reading comfort popover), `theme.rs` (XDG portal auto theme),
-  `search.rs` (find), `results.rs` (regex matching & sidebar results list).
+  `search.rs` (find), `results.rs` (regex matching & virtualised sidebar results list).
 - `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
   animation), `draw.rs`, `input.rs` (pointer, touch, keyboard), `color.rs` (theme & brightness/contrast
   matrix, tested), `jumps.rs` (back/forward jump history, tested), `crop.rs` (auto-crop margin detection, tested).
@@ -114,7 +114,7 @@ Source layout (`src/`):
   & approximate cue synthesis); `audio.rs` is the gapless audio output (MP3 + WAV decoding).
 - `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `highlights.rs` (highlight colors,
   coordinate math, deduplication), `store.rs` (settings, bookmarks, highlights), `pdf.rs` / `render.rs`
-  (poppler helpers and render pool).
+  (poppler helpers and the render pool shared by pages and thumbnails), `debug.rs` (`PDFV_DEBUG` logging).
 
 Release packages (`.deb`, `.AppImage`, `.tar.gz` and checksums in `dist/`) are built with
 `scripts/package.sh`; it downloads `linuxdeploy` and its GTK plugin on first use.

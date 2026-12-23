@@ -54,7 +54,7 @@ pub fn chunk_page(pt: &PageText, page: i32, start: usize, first: bool, skip: Opt
     //    breaks (paragraph ends / headings) as positions in the cleaned text.
     let mut cv: Vec<char> = Vec::with_capacity(chars.len());
     let mut map: Vec<usize> = Vec::with_capacity(chars.len());
-    let mut hard: std::collections::HashSet<usize> = Default::default();
+    let mut hard: HashSet<usize> = Default::default();
     let mut space = true;
     for i in start..chars.len() {
         let c = chars[i];
@@ -169,6 +169,8 @@ pub fn chunk_selection(page: i32, text: &str) -> Vec<Chunk> {
     let pt = PageText { chars: text.chars().collect(), rects: vec![], height: 0.0 };
     chunk_page(&pt, page, 0, true, None)
 }
+
+/// Text lines in the top / bottom 10 % of a page as
 /// (char start, char end, signature). The signature ignores digits, case and
 /// punctuation so "Page 547" and "Page 548" compare equal.
 fn margin_lines(pt: &PageText) -> Vec<(usize, usize, String)> {
@@ -248,7 +250,7 @@ pub fn sentence_around(text: &str, r: (usize, usize)) -> (usize, usize) {
     while end < n && !is_end(end) {
         end += 1;
     }
-    ((start).min(n), (end + 1).min(n))
+    (start.min(n), (end + 1).min(n))
 }
 
 /// Merge per-character boxes of a chunk range into line boxes.

@@ -27,10 +27,28 @@ impl RectF {
     pub fn union(&self, o: &RectF) -> RectF {
         RectF { x1: self.x1.min(o.x1), y1: self.y1.min(o.y1), x2: self.x2.max(o.x2), y2: self.y2.max(o.y2) }
     }
+    pub fn to_poppler(self) -> poppler::Rectangle {
+        let mut r = poppler::Rectangle::new();
+        r.set_x1(self.x1);
+        r.set_y1(self.y1);
+        r.set_x2(self.x2);
+        r.set_y2(self.y2);
+        r
+    }
     /// Convert a poppler rectangle with bottom-left origin.
     pub fn from_bottom_left(r: &poppler::Rectangle, page_h: f64) -> Self {
         RectF::new(r.x1(), page_h - r.y2(), r.x2(), page_h - r.y1())
     }
+}
+
+/// Collapse every run of whitespace to one space.
+pub fn squash(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Single-line text of a page area.
+pub fn text_in(page: &poppler::Page, area: RectF, style: poppler::SelectionStyle) -> String {
+    page.selected_text(style, &mut area.to_poppler()).map(|s| squash(&s)).unwrap_or_default()
 }
 
 /// A destination inside the document: page index (0-based) and optional y (points from top).
@@ -142,7 +160,7 @@ pub fn outline(doc: &poppler::Document) -> Vec<OutlineItem> {
                     Some(LinkTarget::Dest(d)) => Some(d),
                     _ => None,
                 };
-                out.push(OutlineItem { title: title.split_whitespace().collect::<Vec<_>>().join(" "), depth, dest });
+                out.push(OutlineItem { title: squash(&title), depth, dest });
                 ffi::poppler_action_free(a);
             }
             let child = ffi::poppler_index_iter_get_child(it);
@@ -205,8 +223,8 @@ pub fn text_layout(page: &poppler::Page) -> Vec<RectF> {
     out
 }
 
-/// Text selection between two points on one page (glyph style). Returns rects + text.
-pub fn select(page: &poppler::Page, a: (f64, f64), b: (f64, f64)) -> (Vec<RectF>, String) {
+/// Text selection between two points on one page. Returns rects + text.
+pub fn select(page: &poppler::Page, a: (f64, f64), b: (f64, f64), style: poppler::SelectionStyle) -> (Vec<RectF>, String) {
     const S: f64 = 4.0; // region is integer based, sample at 4x for precision
     let mut r = poppler::Rectangle::new();
     r.set_x1(a.0);
@@ -214,11 +232,11 @@ pub fn select(page: &poppler::Page, a: (f64, f64), b: (f64, f64)) -> (Vec<RectF>
     r.set_x2(b.0);
     r.set_y2(b.1);
     let text = page
-        .selected_text(poppler::SelectionStyle::Glyph, &mut r)
+        .selected_text(style, &mut r)
         .map(|s| s.to_string())
         .unwrap_or_default();
     let mut rects = Vec::new();
-    if let Some(region) = page.selected_region(S, poppler::SelectionStyle::Glyph, &mut r) {
+    if let Some(region) = page.selected_region(S, style, &mut r) {
         for i in 0..region.num_rectangles() {
             let rr = region.rectangle(i);
             rects.push(RectF::new(
@@ -234,20 +252,11 @@ pub fn select(page: &poppler::Page, a: (f64, f64), b: (f64, f64)) -> (Vec<RectF>
 
 /// Extract text covered by a list of top-left rectangles on a page.
 fn extract_rects_text(page: &poppler::Page, rects: &[RectF]) -> String {
-    let mut parts = Vec::with_capacity(rects.len());
-    for rr in rects {
-        let mut r = poppler::Rectangle::new();
-        r.set_x1(rr.x1);
-        r.set_y1(rr.y1);
-        r.set_x2(rr.x2);
-        r.set_y2(rr.y2);
-        if let Some(s) = page.selected_text(poppler::SelectionStyle::Glyph, &mut r) {
-            let t = s.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !t.is_empty() {
-                parts.push(t);
-            }
-        }
-    }
+    let parts: Vec<String> = rects
+        .iter()
+        .map(|r| text_in(page, *r, poppler::SelectionStyle::Glyph))
+        .filter(|t| !t.is_empty())
+        .collect();
     parts.join(" ")
 }
 

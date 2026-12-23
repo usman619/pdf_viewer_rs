@@ -32,7 +32,7 @@ pub(super) fn extract_snippet(text: &str, char_start: usize, char_end: usize) ->
     {
         hi = e + sp;
     }
-    let body: String = chars[lo..hi].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = pdf::squash(&chars[lo..hi].iter().collect::<String>());
     let mut out = String::new();
     if lo > 0 {
         out.push('…');
@@ -93,16 +93,8 @@ pub(super) fn find_regex_on_page(text: &str, rects: &[RectF], re: &regex_lite::R
 
 /// Extract a short line snippet around a Poppler hit rectangle.
 pub(super) fn snippet_for_rect(page: &poppler::Page, rect: RectF) -> String {
-    let (w, _) = page.size();
-    let mut r = poppler::Rectangle::new();
-    r.set_x1(0.0);
-    r.set_x2(w);
-    r.set_y1(rect.y1);
-    r.set_y2(rect.y2);
-    let text = page
-        .selected_text(poppler::SelectionStyle::Line, &mut r)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default();
+    let line = RectF::new(0.0, rect.y1, page.size().0, rect.y2);
+    let text = pdf::text_in(page, line, poppler::SelectionStyle::Line);
     let mut s: String = text.chars().take(72).collect();
     if text.chars().count() > 72 {
         s.push('…');
@@ -110,85 +102,90 @@ pub(super) fn snippet_for_rect(page: &poppler::Page, rect: RectF) -> String {
     s
 }
 
-fn make_result_row(page: i32, snippet: &str) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let pg = gtk::Label::builder().label(format!("p. {}", page + 1)).css_classes(["dim-label"]).xalign(1.0).width_chars(5).build();
-    let txt = gtk::Label::builder()
-        .label(if snippet.is_empty() { "(match)" } else { snippet })
-        .xalign(0.0)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .tooltip_text(snippet)
-        .hexpand(true)
-        .build();
-    b.append(&pg);
-    b.append(&txt);
-    b
+/// Model string of a result: the page label and the snippet, tab-separated.
+pub(super) fn row_text(page: i32, snippet: &str) -> String {
+    format!("p. {}\t{}", page + 1, if snippet.is_empty() { "(match)" } else { snippet })
 }
 
-impl Window {
-    pub(super) fn refresh_results_list(&self) {
-        self.results_list.remove_all();
-        let (items, cur, query, done, err) = {
-            let st = self.st.borrow();
-            let Some(tab) = st.active() else { return };
-            let s = &tab.search;
-            let items: Vec<(i32, String)> = s.hits.iter().zip(s.snippets.iter()).map(|((p, _), sn)| (*p, sn.clone())).collect();
-            (items, s.cur, s.query.clone(), s.done, s.error.clone())
-        };
-        if let Some(e) = err {
-            let l = gtk::Label::builder()
-                .label(format!("Invalid regex: {e}"))
-                .wrap(true)
-                .css_classes(["dim-label"])
-                .margin_top(12)
-                .build();
-            self.results_list.append(&l);
-            return;
-        }
-        if items.is_empty() {
-            let msg = if query.trim().is_empty() {
-                "Find in document (Ctrl+F) to list results"
-            } else if done {
-                "No matches"
-            } else {
-                "Searching…"
-            };
-            self.results_list.append(&gtk::Label::builder().label(msg).wrap(true).css_classes(["dim-label"]).margin_top(12).build());
-            return;
-        }
-        for (page, snippet) in &items {
-            self.results_list.append(&make_result_row(*page, snippet));
-        }
-        if let Some(c) = cur
-            && let Some(row) = self.results_list.row_at_index(c as i32)
-        {
-            self.results_list.select_row(Some(&row));
+/// The sidebar's Search Results list. Only the rows on screen have widgets, so
+/// it stays fast with tens of thousands of matches.
+pub(super) struct ResultsList {
+    pub widget: gtk::Box,
+    note: gtk::Label,
+    list: gtk::ListView,
+    selection: gtk::SingleSelection,
+}
+
+impl ResultsList {
+    /// `picked(position, clicked)` runs when a result is chosen: by click, or
+    /// by moving the selection with the keyboard (also after `select`).
+    pub fn new(picked: impl Fn(usize, bool) + 'static) -> Self {
+        let picked = Rc::new(picked);
+        let factory = gtk::SignalListItemFactory::new();
+        let f = picked.clone();
+        factory.connect_setup(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&gtk::Label::builder().css_classes(["dim-label"]).xalign(1.0).width_chars(5).build());
+            row.append(&gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).hexpand(true).build());
+            // Clicking the selected result again must jump back to it.
+            let click = gtk::GestureClick::new();
+            let (f, it) = (f.clone(), item.downgrade());
+            click.connect_released(move |_, _, _, _| {
+                if let Some(it) = it.upgrade().filter(|it| it.position() != gtk::INVALID_LIST_POSITION) {
+                    f(it.position() as usize, true);
+                }
+            });
+            row.add_controller(click);
+            item.set_child(Some(&row));
+        });
+        factory.connect_bind(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let text = item.item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
+            let (page, snippet) = text.split_once('\t').unwrap_or(("", &text));
+            let first = item.child().and_then(|c| c.first_child());
+            let second = first.as_ref().and_then(|c| c.next_sibling());
+            if let (Some(p), Some(s)) = (first.and_downcast::<gtk::Label>(), second.and_downcast::<gtk::Label>()) {
+                p.set_text(page);
+                s.set_text(snippet);
+                s.set_tooltip_text(Some(snippet));
+            }
+        });
+        let selection = gtk::SingleSelection::builder().autoselect(false).can_unselect(true).build();
+        let f = picked.clone();
+        selection.connect_selected_notify(move |s| {
+            if s.selected() != gtk::INVALID_LIST_POSITION {
+                f(s.selected() as usize, false);
+            }
+        });
+        let list = gtk::ListView::builder().model(&selection).factory(&factory).css_classes(["sidebar-list"]).build();
+        list.connect_activate(move |_, pos| picked(pos as usize, true));
+        let note = gtk::Label::builder().wrap(true).css_classes(["dim-label"]).margin_top(12).build();
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        widget.append(&note);
+        widget.append(&scrolled(&list));
+        Self { widget, note, list, selection }
+    }
+
+    pub fn set_note(&self, text: &str) {
+        self.note.set_text(text);
+        self.note.set_visible(!text.is_empty());
+    }
+
+    pub fn set_rows(&self, rows: &gtk::StringList) {
+        if self.selection.model().as_ref() != Some(rows.upcast_ref()) {
+            self.selection.set_model(Some(rows));
         }
     }
 
-    /// Incrementally insert newly found hits into the sidebar results list.
-    pub(super) fn insert_results_rows(&self, pos: usize, page: i32, snippets: &[String], had_placeholder: bool) {
-        if had_placeholder {
-            self.results_list.remove_all();
-        }
-        for (i, snippet) in snippets.iter().enumerate() {
-            let row = make_result_row(page, snippet);
-            self.results_list.insert(&row, (pos + i) as i32);
-        }
-        self.select_current_result();
+    pub fn select(&self, pos: Option<usize>) {
+        self.selection.set_selected(pos.map_or(gtk::INVALID_LIST_POSITION, |p| p as u32));
     }
 
-    pub(super) fn select_current_result(&self) {
-        let (has_hits, cur) = {
-            let st = self.st.borrow();
-            let Some(tab) = st.active() else { return };
-            (!tab.search.hits.is_empty(), tab.search.cur)
-        };
-        if has_hits
-            && let Some(c) = cur
-            && let Some(row) = self.results_list.row_at_index(c as i32)
-        {
-            self.results_list.select_row(Some(&row));
+    /// Scroll a result into view.
+    pub fn reveal(&self, pos: Option<usize>) {
+        if let Some(p) = pos.filter(|&p| (p as u32) < self.selection.n_items()) {
+            self.list.scroll_to(p as u32, gtk::ListScrollFlags::NONE, None);
         }
     }
 }

@@ -1,11 +1,12 @@
 //! Main window: header bar, tab bar, sidebar (contents / bookmarks / highlights),
 //! find bar, read-aloud bar, loading overlay and all actions.
 
+use crate::debug::Timer;
 use crate::loader::{self, LoadMsg};
 use crate::pdf::{self, RectF};
 use crate::store::{self, Bookmark, Highlight, LayoutMode, Theme};
 use crate::tts::{self, Status, Tts};
-use crate::view::{EffectiveTheme, PdfView, DPI_SCALE};
+use crate::view::{EffectiveTheme, Hits, PdfView, DPI_SCALE};
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -25,6 +26,8 @@ mod tabs;
 mod theme;
 mod thumbs;
 
+use sidebar::reveal_row;
+
 #[derive(Default)]
 struct Search {
     query: String,
@@ -33,8 +36,9 @@ struct Search {
     regex: bool,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
-    hits: Vec<(i32, RectF)>,
-    snippets: Vec<String>,
+    hits: Hits,
+    /// Sidebar rows, one per hit.
+    rows: gtk::StringList,
     cur: Option<usize>,
     done: bool,
     error: Option<String>,
@@ -49,6 +53,9 @@ struct WinSt {
     tts_tab: Option<u64>,
     recent_uris: Vec<String>,
     toast_timer: Option<glib::SourceId>,
+    /// Targets of the contents rows (active tab; empty until the pane is shown).
+    outline: Vec<Option<pdf::Dest>>,
+    outline_stale: bool,
 }
 
 impl WinSt {
@@ -89,13 +96,14 @@ pub struct Window {
     case_btn: gtk::ToggleButton,
     word_btn: gtk::ToggleButton,
     regex_btn: gtk::ToggleButton,
+    paned: gtk::Paned,
     sidebar: gtk::Box,
     sidebar_btn: gtk::ToggleButton,
     sidebar_stack: gtk::Stack,
     outline_list: gtk::ListBox,
     bm_list: gtk::ListBox,
     hl_list: gtk::ListBox,
-    results_list: gtk::ListBox,
+    results: results::ResultsList,
     thumbs: Rc<thumbs::ThumbStrip>,
     sys_theme: Rc<theme::SystemTheme>,
     loading: gtk::Box,
@@ -126,10 +134,10 @@ pdfview.sepia { background-color: #d8ccb8; }
 .sidebar-list { background: transparent; }
 .sidebar-list row { padding: 3px 6px; min-height: 0; }
 .sidebar-list label { font-size: 0.85em; }
+.sidebar-list row:selected, .thumb-list row.thumb-current { background-color: alpha(@theme_selected_bg_color, 0.28); color: @theme_fg_color; border-radius: 6px; }
 .sidebar-list .toc-top { font-weight: 600; }
 .sidebar-switcher button { min-height: 26px; padding: 2px 10px; }
 .thumb-page { background: white; box-shadow: 0 1px 3px alpha(black, 0.25); }
-.thumb-list row.thumb-current { background-color: alpha(@theme_selected_bg_color, 0.28); border-radius: 6px; }
 .empty-title { font-size: 20px; font-weight: bold; }
 .tts-bar { padding: 6px 10px; border-top: 1px solid alpha(currentColor, 0.15); }
 .page-entry { min-width: 0; }
@@ -155,6 +163,20 @@ fn icon_btn(icon: &str, tip: &str) -> gtk::Button {
     gtk::Button::builder().icon_name(icon).tooltip_text(tip).build()
 }
 
+/// Let Escape dismiss a dialog window.
+fn close_on_escape(dlg: &gtk::Window) {
+    let keys = gtk::EventControllerKey::new();
+    let d = dlg.downgrade();
+    keys.connect_key_pressed(move |_, k, _, _| match d.upgrade() {
+        Some(d) if k == gdk::Key::Escape => {
+            d.close();
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    dlg.add_controller(keys);
+}
+
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     gtk::ScrolledWindow::builder().child(child).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build()
 }
@@ -169,7 +191,7 @@ impl Window {
 
     pub fn new(app: &gtk::Application) -> Rc<Self> {
         let settings = store::settings();
-        let win = gtk::ApplicationWindow::builder().application(app).title("PDF Viewer").default_width(1100).default_height(850).build();
+        let win = gtk::ApplicationWindow::builder().application(app).title("PDF Viewer").default_width(settings.window.0.max(400)).default_height(settings.window.1.max(300)).maximized(settings.maximized).build();
 
         // ---------------- header
         let header = gtk::HeaderBar::new();
@@ -333,14 +355,23 @@ impl Window {
         let outline_list = mk_list();
         let bm_list = mk_list();
         let hl_list = mk_list();
-        let results_list = mk_list();
         let thumbs = thumbs::ThumbStrip::new();
+        // The list exists before the window controller does; it is linked below.
+        let controller: Rc<RefCell<std::rc::Weak<Self>>> = Rc::default();
+        let c = controller.clone();
+        let results = results::ResultsList::new(move |pos, clicked| {
+            let Some(t) = c.borrow().upgrade() else { return };
+            let shown = t.st.borrow().active().and_then(|tab| tab.search.cur);
+            if clicked || shown != Some(pos) {
+                t.jump_to_hit(pos);
+            }
+        });
         // Icon-only tabs (the title becomes the tooltip).
         stack.add_titled(&scrolled(&outline_list), Some("outline"), "Contents").set_icon_name("view-list-symbolic");
         stack.add_titled(&scrolled(&bm_list), Some("bookmarks"), "Bookmarks").set_icon_name("user-bookmarks-symbolic");
         stack.add_titled(&highlights::build_highlights_pane(&hl_list), Some("highlights"), "Highlights").set_icon_name("document-edit-symbolic");
         stack.add_titled(&thumbs.widget, Some("thumbs"), "Pages").set_icon_name("view-grid-symbolic");
-        stack.add_titled(&scrolled(&results_list), Some("results"), "Search Results").set_icon_name("system-search-symbolic");
+        stack.add_titled(&results.widget, Some("results"), "Search Results").set_icon_name("system-search-symbolic");
         let switcher = gtk::StackSwitcher::builder().stack(&stack).halign(gtk::Align::Center).margin_top(6).margin_bottom(6).css_classes(["sidebar-switcher"]).build();
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.append(&switcher);
@@ -440,7 +471,7 @@ impl Window {
         right.append(&search_bar);
         right.append(&overlay);
         right.append(&tts_bar);
-        let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&sidebar).end_child(&right).resize_start_child(false).shrink_start_child(false).position(260).vexpand(true).build();
+        let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&sidebar).end_child(&right).resize_start_child(false).shrink_start_child(false).position(settings.sidebar_width.max(240)).vexpand(true).build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&tab_bar);
         root.append(&paned);
@@ -487,13 +518,14 @@ impl Window {
             case_btn,
             word_btn,
             regex_btn,
+            paned,
             sidebar,
             sidebar_btn,
             sidebar_stack: stack,
             outline_list,
             bm_list,
             hl_list,
-            results_list,
+            results,
             thumbs,
             sys_theme,
             loading,
@@ -514,6 +546,7 @@ impl Window {
             tts,
             st: RefCell::new(WinSt::default()),
         });
+        *controller.borrow_mut() = Rc::downgrade(&this);
         this.setup_actions(app);
         this.connect_signals(&voice_dd, &rate_spin, &comfort_pop);
         this.new_tab();
@@ -561,6 +594,13 @@ impl Window {
         }
     }
 
+    /// Set a toggle's shown state without running its handler.
+    fn set_state(&self, name: &str, v: bool) {
+        if let Some(a) = self.win.lookup_action(name).and_then(|a| a.downcast::<gio::SimpleAction>().ok()) {
+            a.set_state(&v.to_variant());
+        }
+    }
+
     fn set_toggle(&self, name: &str, v: bool) {
         if let Some(a) = self.win.lookup_action(name) {
             a.change_state(&v.to_variant());
@@ -601,12 +641,6 @@ impl Window {
         }
     }
 
-    pub(super) fn sync_thumbs_active(&self) {
-        let active = self.sidebar.is_visible()
-            && self.sidebar_stack.visible_child_name().as_deref() == Some("thumbs");
-        self.thumbs.set_active(active);
-    }
-
     pub(super) fn effective_theme(&self) -> EffectiveTheme {
         match store::settings().theme_choice() {
             Theme::Auto => {
@@ -618,11 +652,14 @@ impl Window {
         }
     }
 
+    fn views(&self) -> Vec<PdfView> {
+        self.st.borrow().tabs.iter().map(|t| t.view.clone()).collect()
+    }
+
     fn apply_canvas_visuals(&self) {
         let s = store::settings();
         let eff = self.effective_theme();
-        let views: Vec<PdfView> = self.st.borrow().tabs.iter().map(|t| t.view.clone()).collect();
-        for v in views {
+        for v in self.views() {
             v.set_visual_theme(eff, s.brightness, s.contrast);
         }
     }
@@ -685,18 +722,10 @@ impl Window {
         self.action("zoom-out-fine", |t| t.active_view().zoom_fine(false));
         self.action("zoom-fit", |t| t.active_view().set_fit_width());
         self.action("zoom-reset", |t| t.active_view().zoom_to(DPI_SCALE, None, false));
-        self.action("prev-page", |t| {
-            t.active_view().step_page(-1);
-        });
-        self.action("next-page", |t| {
-            t.active_view().step_page(1);
-        });
-        self.action("nav-back", |t| {
-            t.active_view().jump_back();
-        });
-        self.action("nav-forward", |t| {
-            t.active_view().jump_forward();
-        });
+        self.action("prev-page", |t| t.active_view().step_page(-1));
+        self.action("next-page", |t| t.active_view().step_page(1));
+        self.action("nav-back", |t| t.active_view().jump(true));
+        self.action("nav-forward", |t| t.active_view().jump(false));
         self.action("rotate-cw", |t| t.rotate_by(90));
         self.action("rotate-ccw", |t| t.rotate_by(-90));
         self.action("goto-page", |t| {
@@ -780,8 +809,7 @@ impl Window {
             a.set_state(&name.to_variant());
             store::update_settings(|s| s.layout = mode);
             if let Some(t) = w.upgrade() {
-                let views: Vec<PdfView> = t.st.borrow().tabs.iter().map(|tab| tab.view.clone()).collect();
-                for v in views {
+                for v in t.views() {
                     v.set_layout_mode(mode);
                 }
             }
@@ -789,8 +817,7 @@ impl Window {
         self.win.add_action(&layout_act);
 
         self.toggle_action("cover-page", s.cover_page, |t, v| {
-            let views: Vec<PdfView> = t.st.borrow().tabs.iter().map(|tab| tab.view.clone()).collect();
-            for view in views {
+            for view in t.views() {
                 view.set_cover_page(v);
             }
             store::update_settings(|s| s.cover_page = v);
@@ -806,7 +833,7 @@ impl Window {
             if t.sidebar_btn.is_active() != v {
                 t.sidebar_btn.set_active(v);
             }
-            t.sync_thumbs_active();
+            t.sync_sidebar();
             store::update_settings(|s| s.sidebar = v);
         });
         self.action("find", |t| {
@@ -967,7 +994,7 @@ impl Window {
         let w = self.weak();
         self.sidebar_stack.connect_visible_child_name_notify(move |_| {
             if let Some(t) = w.upgrade() {
-                t.sync_thumbs_active();
+                t.sync_sidebar();
             }
         });
         let w = self.weak();
@@ -1018,6 +1045,7 @@ impl Window {
                 view.record_jump();
                 view.scroll_to_page(n - 1, None, false);
             }
+            e.set_text(&(view.current_page() + 1).to_string()); // tidy up invalid or out-of-range input
             view.grab_focus();
         });
 
@@ -1084,7 +1112,7 @@ impl Window {
         let w = self.weak();
         self.outline_list.connect_row_activated(move |_, row| {
             let Some(t) = w.upgrade() else { return };
-            let d = t.st.borrow().active().and_then(|tab| tab.outline.get(row.index() as usize).copied().flatten());
+            let d = t.st.borrow().outline.get(row.index() as usize).copied().flatten();
             if let Some(d) = d {
                 t.active_view().goto_dest(d);
             }
@@ -1112,13 +1140,6 @@ impl Window {
                 view.scroll_to_page(page, Some(y), false);
             }
         });
-        let w = self.weak();
-        self.results_list.connect_row_activated(move |_, row| {
-            if let Some(t) = w.upgrade() {
-                t.jump_to_hit(row.index() as usize);
-            }
-        });
-
         // Read aloud.
         let w = self.weak();
         self.tts.connect_status(move |s| {
@@ -1217,12 +1238,19 @@ impl Window {
         self.win.connect_close_request(move |_| {
             if let Some(t) = w.upgrade() {
                 t.tts.stop();
-                t.thumbs.shutdown();
+                t.thumbs.clear();
                 t.ctx_menu.popdown();
                 if t.ctx_menu.parent().is_some() {
                     t.ctx_menu.unparent();
                 }
                 t.shutdown_all_tabs();
+                let (w, h) = t.win.default_size();
+                let (maximized, sidebar_width) = (t.win.is_maximized(), t.paned.position());
+                store::update_settings(|s| {
+                    s.window = (w, h);
+                    s.maximized = maximized;
+                    s.sidebar_width = sidebar_width;
+                });
                 store::save_now();
                 let _ = unsafe { t.win.steal_data::<Rc<Window>>("pdfv-ctrl") };
             }
@@ -1256,7 +1284,7 @@ impl Window {
             tab.tts_prompted = true;
         }
         self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
-        self.tts.start_from_char(page, ch);
+        self.tts.start_from(page, ch);
     }
 
     fn tts_selection(self: &Rc<Self>) {
@@ -1318,9 +1346,10 @@ impl Window {
             ("Ctrl+T / Ctrl+W", "New tab / close tab"),
             ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
             ("Ctrl+1..9", "Switch to tab 1–9"),
-            ("Ctrl+F  /  /", "Find"),
+            ("Ctrl+F or /", "Find"),
             ("Enter / Shift+Enter, F3", "Next / previous match"),
             ("Ctrl+E", "Search selection on the web"),
+            ("Double / triple click", "Select word / line"),
             ("Ctrl+C", "Copy selection"),
             ("Ctrl+H", "Highlight selection"),
             ("Ctrl+Shift+S", "Save copy with highlights"),
@@ -1344,6 +1373,8 @@ impl Window {
             grid.attach(&gtk::Label::builder().label(*k).xalign(0.0).css_classes(["monospace"]).build(), 0, i as i32, 1, 1);
             grid.attach(&gtk::Label::builder().label(*d).xalign(0.0).build(), 1, i as i32, 1, 1);
         }
-        gtk::Window::builder().transient_for(&self.win).modal(true).title("Keyboard Shortcuts").child(&grid).resizable(false).build().present();
+        let dlg = gtk::Window::builder().transient_for(&self.win).modal(true).title("Keyboard Shortcuts").child(&grid).resizable(false).build();
+        close_on_escape(&dlg);
+        dlg.present();
     }
 }

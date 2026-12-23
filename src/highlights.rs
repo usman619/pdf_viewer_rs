@@ -29,14 +29,7 @@ impl HighlightColor {
     }
 
     pub fn from_id(s: &str) -> Option<Self> {
-        match s {
-            "yellow" => Some(Self::Yellow),
-            "green" => Some(Self::Green),
-            "blue" => Some(Self::Blue),
-            "pink" => Some(Self::Pink),
-            "orange" => Some(Self::Orange),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|c| c.id() == s)
     }
 
     pub fn label(self) -> &'static str {

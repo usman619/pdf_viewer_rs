@@ -3,7 +3,6 @@
 use super::*;
 
 impl PdfView {
-
     pub(super) fn links_for(&self, page: i32) -> Rc<Vec<Link>> {
         if let Some(l) = self.st().links.get(&page) {
             return l.clone();
@@ -54,22 +53,14 @@ impl PdfView {
             let wheel = c.unit() == gdk::ScrollUnit::Wheel;
             let discrete = wheel && dx.fract() == 0.0 && dy.fract() == 0.0;
             v.st_mut().wheel_unit = wheel;
-            if debug() {
+            log("pdfv", || {
                 let (sx, sy) = v.scroll_pos();
-                eprintln!(
-                    "[pdfv {:7.3}] scroll dx {dx:.3} dy {dy:.3} unit {} discrete {discrete} ctrl {} pinching {} pos ({sx:.0},{sy:.0})",
-                    dbg_t(),
-                    if wheel { "wheel" } else { "surface" },
-                    mods.contains(gdk::ModifierType::CONTROL_MASK),
-                    v.pinching()
-                );
-            }
+                format!("scroll dx {dx:.3} dy {dy:.3} unit {} discrete {discrete} ctrl {} pinching {} pos ({sx:.0},{sy:.0})", if wheel { "wheel" } else { "surface" }, mods.contains(gdk::ModifierType::CONTROL_MASK), v.pinching())
+            });
             // Drop synthetic Ctrl+wheel events that X11/touchegg emits during a
             // native GestureZoom, and stray scroll events during any pinch.
             if mods.contains(gdk::ModifierType::CONTROL_MASK) && v.native_pinch_recent() {
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] scroll: dropped synthetic ctrl+scroll during native pinch", dbg_t());
-                }
+                log("pdfv", || "scroll: dropped synthetic ctrl+scroll during native pinch".into());
                 return glib::Propagation::Stop;
             }
             if v.native_pinch_active() || (!discrete && v.pinching()) {
@@ -106,14 +97,10 @@ impl PdfView {
         sc.connect_decelerate(move |_, vx, vy| {
             let Some(v) = w.upgrade() else { return };
             if v.native_pinch_recent() || v.pinching() {
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] decelerate ({vx:.1},{vy:.1}): ignored during pinch", dbg_t());
-                }
+                log("pdfv", || format!("decelerate ({vx:.1},{vy:.1}): ignored during pinch"));
                 return;
             }
-            if debug() {
-                eprintln!("[pdfv {:7.3}] decelerate ({vx:.1},{vy:.1})", dbg_t());
-            }
+            log("pdfv", || format!("decelerate ({vx:.1},{vy:.1})"));
             let k = if v.st().wheel_unit { v.wheel_step() / 1.3 } else { 1.0 };
             v.start_momentum(vx * k, vy * k);
         });
@@ -124,9 +111,7 @@ impl PdfView {
         let w = self.downgrade();
         gz.connect_begin(move |g, _| {
             if let Some(v) = w.upgrade() {
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] gesture_zoom begin center {:?}", dbg_t(), g.bounding_box_center());
-                }
+                log("pdfv", || format!("gesture_zoom begin center {:?}", g.bounding_box_center()));
                 v.cancel_anim();
                 let z = v.zoom();
                 let mut st = v.st_mut();
@@ -138,9 +123,7 @@ impl PdfView {
         let w = self.downgrade();
         gz.connect_end(move |_, _| {
             if let Some(v) = w.upgrade() {
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] gesture_zoom end", dbg_t());
-                }
+                log("pdfv", || "gesture_zoom end".into());
                 let mut st = v.st_mut();
                 st.native_pinch = false;
                 st.native_pinch_end = glib::monotonic_time();
@@ -158,9 +141,7 @@ impl PdfView {
         gz.connect_scale_changed(move |g, s| {
             if let Some(v) = w.upgrade() {
                 let z0 = v.st().zoom0;
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] gesture_zoom scale {s:.3} center {:?}", dbg_t(), g.bounding_box_center());
-                }
+                log("pdfv", || format!("gesture_zoom scale {s:.3} center {:?}", g.bounding_box_center()));
                 v.set_zoom(z0 * s, g.bounding_box_center());
             }
         });
@@ -199,7 +180,7 @@ impl PdfView {
                         cb(u);
                     }
                 }
-                None => v.clear_selection(),
+                None => v.plain_click(x + ox, y + oy),
             }
         });
         self.add_controller(drag);
@@ -241,9 +222,17 @@ impl PdfView {
                 st.pointer = (x, y);
                 st.pointer_in = true;
             }
-            let name = if v.st().drag.is_some() {
+            let dragging = v.st().drag.is_some();
+            let link = if dragging { None } else { v.link_at(x, y) };
+            // Show where a link leads before it is clicked.
+            v.set_tooltip_text(match &link {
+                Some(LinkTarget::Uri(u)) => Some(u.clone()),
+                Some(LinkTarget::Dest(d)) => Some(format!("Go to page {}", d.page + 1)),
+                None => None,
+            }.as_deref());
+            let name = if dragging {
                 "text"
-            } else if v.link_at(x, y).is_some() {
+            } else if link.is_some() {
                 "pointer"
             } else if v.point_at(x, y).is_some() {
                 "text"
@@ -320,6 +309,37 @@ impl PdfView {
         self.add_controller(keys);
     }
 
+    /// Click on plain page content: one click clears the selection, two select
+    /// the word and three the line.
+    fn plain_click(&self, x: f64, y: f64) {
+        let now = glib::monotonic_time();
+        let max_gap = self.settings().gtk_double_click_time() as i64 * 1000;
+        let count = {
+            let mut st = self.st_mut();
+            let (t, px, py, n) = st.click;
+            let again = n < 3 && now - t < max_gap && (x - px).hypot(y - py) < 5.0;
+            let n = if again { n + 1 } else { 1 };
+            st.click = (now, x, y, n);
+            n
+        };
+        let style = match count {
+            2 => poppler::SelectionStyle::Word,
+            3 => poppler::SelectionStyle::Line,
+            _ => return self.clear_selection(),
+        };
+        if let Some((page, px, py)) = self.point_at(x, y) {
+            self.select(page, (px, py), (px, py), style);
+        }
+    }
+
+    fn select(&self, page: i32, a: (f64, f64), b: (f64, f64), style: poppler::SelectionStyle) {
+        let Some(pg) = self.document().and_then(|d| d.page(page)) else { return };
+        let (rects, text) = pdf::select(&pg, a, b, style);
+        self.st_mut().selection = if rects.is_empty() { None } else { Some(Selection { page, rects, text }) };
+        self.queue_draw();
+        self.emit_selection();
+    }
+
     /// Point on the nearest page even when the pointer is in the gap/margin.
     pub(super) fn nearest_point(&self, x: f64, y: f64) -> Option<(i32, f64, f64)> {
         let (sx, sy) = self.scroll_pos();
@@ -354,11 +374,6 @@ impl PdfView {
         } else {
             (bx, by)
         };
-        let Some(doc) = self.document() else { return };
-        let Some(pg) = doc.page(page) else { return };
-        let (rects, text) = pdf::select(&pg, (ax, ay), b);
-        self.st_mut().selection = if rects.is_empty() { None } else { Some(Selection { page, rects, text }) };
-        self.queue_draw();
-        self.emit_selection();
+        self.select(page, (ax, ay), b, poppler::SelectionStyle::Glyph);
     }
 }

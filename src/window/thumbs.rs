@@ -1,12 +1,12 @@
 //! Page thumbnail strip (4th sidebar tab).
-//! Renders thumbnails lazily off the UI thread on a single lightweight worker,
-//! keeps texture memory bounded, highlights the current page, and jumps on click.
+//! Rows are built when the strip is first shown, thumbnails are rendered lazily
+//! off the UI thread, and texture memory is bounded. Clicking a page jumps to it.
 
+use crate::render::{Bitmap, Job, Pool};
 use gtk::{gdk, glib, prelude::*};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
 
 /// Display width of each thumbnail in logical pixels.
 const THUMB_W: i32 = 148;
@@ -22,145 +22,60 @@ struct ThumbJob {
     scale_factor: i32,
 }
 
-struct RenderedThumb {
-    page: i32,
-    rotation: u16,
-    width: i32,
-    height: i32,
-    stride: usize,
-    data: Vec<u8>,
-}
+impl Job for ThumbJob {
+    type Key = (i32, u16);
 
-#[derive(Default)]
-struct Queue {
-    jobs: VecDeque<ThumbJob>,
-    in_flight: HashSet<i32>,
-    stop: bool,
-}
-
-struct Shared {
-    q: Mutex<Queue>,
-    cv: Condvar,
-}
-
-struct ThumbPool {
-    shared: Arc<Shared>,
-    rx: async_channel::Receiver<RenderedThumb>,
-}
-
-impl ThumbPool {
-    fn new(uri: String, password: Option<String>) -> Self {
-        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), cv: Condvar::new() });
-        let (tx, rx) = async_channel::unbounded();
-        let sh = shared.clone();
-        std::thread::Builder::new()
-            .name("thumbs".into())
-            .spawn(move || worker(uri, password, sh, tx))
-            .ok();
-        Self { shared, rx }
+    fn page(&self) -> i32 {
+        self.page
     }
 
-    fn set_jobs(&self, jobs: Vec<ThumbJob>) {
-        let mut q = self.shared.q.lock().unwrap();
-        q.jobs.clear();
-        q.jobs.extend(jobs);
-        drop(q);
-        self.shared.cv.notify_all();
+    fn key(&self) -> Self::Key {
+        (self.page, self.rotation)
     }
 
-    fn stop(&self) {
-        let mut q = self.shared.q.lock().unwrap();
-        q.stop = true;
-        q.jobs.clear();
-        drop(q);
-        self.shared.cv.notify_all();
-        self.rx.close();
-    }
-}
-
-impl Drop for ThumbPool {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn worker(uri: String, password: Option<String>, shared: Arc<Shared>, tx: async_channel::Sender<RenderedThumb>) {
-    let Ok(doc) = crate::render::open_doc(&uri, password.as_deref()) else {
-        return;
-    };
-    loop {
-        let job = {
-            let mut q = shared.q.lock().unwrap();
-            loop {
-                if q.stop {
-                    return;
-                }
-                match q.jobs.pop_front() {
-                    Some(j) if q.in_flight.contains(&j.page) => continue,
-                    Some(j) => {
-                        q.in_flight.insert(j.page);
-                        break j;
-                    }
-                    None => q = shared.cv.wait(q).unwrap(),
-                }
-            }
-        };
-        let out = render_thumb(&doc, job);
-        shared.q.lock().unwrap().in_flight.remove(&job.page);
-        if let Some(out) = out
-            && tx.send_blocking(out).is_err()
-        {
-            return;
+    fn render(&self, page: &poppler::Page) -> Option<Bitmap> {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let (pw, ph) = page.size();
+        if pw <= 0.0 || ph <= 0.0 {
+            return None;
         }
+        let (dw, dh) = if self.rotation % 180 == 90 { (ph, pw) } else { (pw, ph) };
+        let target_w = (THUMB_W * self.scale_factor.clamp(1, 3)) as f64;
+        let s = (target_w / dw).clamp(0.05, 1.5);
+        let (w, h) = ((dw * s).ceil().max(1.0), (dh * s).ceil().max(1.0));
+        Bitmap::paint(w as i32, h as i32, |cr| {
+            match self.rotation {
+                90 => {
+                    cr.translate(w, 0.0);
+                    cr.rotate(FRAC_PI_2);
+                }
+                180 => {
+                    cr.translate(w, h);
+                    cr.rotate(PI);
+                }
+                270 => {
+                    cr.translate(0.0, h);
+                    cr.rotate(3.0 * FRAC_PI_2);
+                }
+                _ => {}
+            }
+            cr.scale(s, s);
+            page.render(cr);
+        })
     }
 }
 
-fn render_thumb(doc: &poppler::Document, job: ThumbJob) -> Option<RenderedThumb> {
-    let page = doc.page(job.page)?;
-    let (pw, ph) = page.size();
-    if pw <= 0.0 || ph <= 0.0 {
-        return None;
-    }
-    let rot = job.rotation % 360;
-    let (dw, dh) = if rot == 90 || rot == 270 { (ph, pw) } else { (pw, ph) };
-    let target_w = (THUMB_W * job.scale_factor.clamp(1, 3)) as f64;
-    let s = (target_w / dw).clamp(0.05, 1.5);
-    let w = (dw * s).ceil().max(1.0) as i32;
-    let h = (dh * s).ceil().max(1.0) as i32;
-    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
-    {
-        let cr = cairo::Context::new(&surf).ok()?;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.paint().ok()?;
-        match rot {
-            90 => {
-                cr.translate(w as f64, 0.0);
-                cr.rotate(std::f64::consts::FRAC_PI_2);
-            }
-            180 => {
-                cr.translate(w as f64, h as f64);
-                cr.rotate(std::f64::consts::PI);
-            }
-            270 => {
-                cr.translate(0.0, h as f64);
-                cr.rotate(3.0 * std::f64::consts::FRAC_PI_2);
-            }
-            _ => {}
-        }
-        cr.scale(s, s);
-        page.render(&cr);
-    }
-    surf.flush();
-    let stride = surf.stride() as usize;
-    let data = surf.data().ok()?.to_vec();
-    Some(RenderedThumb { page: job.page, rotation: rot, width: w, height: h, stride, data })
+/// Row height for a page of `size` shown at `rotation`.
+fn thumb_height((pw, ph): (f64, f64), rotation: u16) -> i32 {
+    let aspect = (ph / pw.max(1.0)).clamp(0.3, 3.0);
+    let aspect = if rotation % 180 == 90 { 1.0 / aspect } else { aspect };
+    (THUMB_W as f64 * aspect).round().clamp(48.0, 260.0) as i32
 }
 
 struct ThumbItem {
     row: gtk::ListBoxRow,
     pic: gtk::Picture,
     has_texture: bool,
-    aspect: f64, // raw h / w
 }
 
 #[derive(Default)]
@@ -170,11 +85,14 @@ struct ThumbSt {
     rotation: u16,
     active: bool,
     current_page: i32,
+    sizes: Vec<(f64, f64)>,
+    /// One per page once the strip has been shown, empty before that.
     items: Vec<ThumbItem>,
+    /// Bring the current page into view once new rows have been laid out.
+    reveal: bool,
     /// LRU order of pages that currently hold a decoded GPU texture.
     cached_lru: VecDeque<i32>,
-    pool: Option<ThumbPool>,
-    generation: u64,
+    pool: Option<Pool<ThumbJob>>,
 }
 
 type SelectCb = Rc<dyn Fn(i32)>;
@@ -218,17 +136,27 @@ impl ThumbStrip {
             }
         });
 
+        let adj = this.widget.vadjustment();
         let w = Rc::downgrade(&this);
-        this.widget.vadjustment().connect_value_changed(move |_| {
+        let update = move || {
             if let Some(t) = w.upgrade() {
                 t.schedule_visible();
             }
-        });
+        };
+        let u = update.clone();
+        adj.connect_value_changed(move |_| u());
+        adj.connect_page_size_notify(move |_| update());
+        // Rows have (new) positions: scroll outside of the layout pass.
         let w = Rc::downgrade(&this);
-        this.widget.vadjustment().connect_page_size_notify(move |_| {
-            if let Some(t) = w.upgrade() {
+        adj.connect_upper_notify(move |_| {
+            let w = w.clone();
+            glib::idle_add_local_once(move || {
+                let Some(t) = w.upgrade() else { return };
+                if std::mem::take(&mut t.st.borrow_mut().reveal) {
+                    t.reveal_current();
+                }
                 t.schedule_visible();
-            }
+            });
         });
 
         this
@@ -238,36 +166,40 @@ impl ThumbStrip {
         *self.on_select.borrow_mut() = Some(Rc::new(f));
     }
 
-    pub fn load(self: &Rc<Self>, uri: &str, password: Option<String>, doc: &poppler::Document, rotation: u16) {
-        self.shutdown();
+    /// Show another document. Rows are created only when the strip is visible.
+    pub fn load(self: &Rc<Self>, uri: &str, password: Option<String>, sizes: Vec<(f64, f64)>, rotation: u16) {
+        self.clear();
         {
             let mut st = self.st.borrow_mut();
-            st.uri = None;
-            st.password = None;
-            st.items.clear();
-            st.current_page = -1;
+            st.uri = Some(uri.to_string());
+            st.password = password;
+            st.rotation = rotation % 360;
+            st.sizes = sizes;
         }
-        self.list.remove_all();
-        let n = doc.n_pages();
-        let mut items = Vec::with_capacity(n as usize);
-        let rot = rotation % 360;
-        for i in 0..n {
-            let (pw, ph) = doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0));
-            let aspect = (ph / pw.max(1.0)).clamp(0.3, 3.0);
-            let eff_aspect = if rot == 90 || rot == 270 { 1.0 / aspect } else { aspect };
-            let h = ((THUMB_W as f64) * eff_aspect).round().clamp(48.0, 260.0) as i32;
+        if self.st.borrow().active {
+            self.build_rows();
+        }
+    }
 
-            let pic = gtk::Picture::new();
-            pic.set_size_request(THUMB_W, h);
-            pic.set_can_shrink(true);
-            pic.set_content_fit(gtk::ContentFit::Contain);
-            pic.add_css_class("thumb-page");
-
-            let label = gtk::Label::builder()
-                .label(format!("{}", i + 1))
-                .css_classes(["dim-label", "thumb-num"])
+    fn build_rows(self: &Rc<Self>) {
+        let _t = crate::debug::Timer::new("build thumbnails");
+        let (sizes, rotation, current) = {
+            let st = self.st.borrow();
+            if !st.items.is_empty() || st.sizes.is_empty() {
+                return;
+            }
+            (st.sizes.clone(), st.rotation, st.current_page)
+        };
+        let mut items = Vec::with_capacity(sizes.len());
+        for (i, size) in sizes.into_iter().enumerate() {
+            let pic = gtk::Picture::builder()
+                .width_request(THUMB_W)
+                .height_request(thumb_height(size, rotation))
+                .can_shrink(true)
+                .content_fit(gtk::ContentFit::Contain)
+                .css_classes(["thumb-page"])
                 .build();
-
+            let label = gtk::Label::builder().label((i + 1).to_string()).css_classes(["dim-label"]).build();
             let vbox = gtk::Box::builder()
                 .orientation(gtk::Orientation::Vertical)
                 .spacing(4)
@@ -277,25 +209,17 @@ impl ThumbStrip {
                 .build();
             vbox.append(&pic);
             vbox.append(&label);
-
             let row = gtk::ListBoxRow::builder().child(&vbox).build();
             self.list.append(&row);
-            items.push(ThumbItem { row, pic, has_texture: false, aspect });
+            items.push(ThumbItem { row, pic, has_texture: false });
         }
         {
             let mut st = self.st.borrow_mut();
-            st.uri = Some(uri.to_string());
-            st.password = password;
-            st.rotation = rot;
             st.items = items;
-            st.cached_lru.clear();
+            st.reveal = true;
             st.current_page = -1;
-            st.generation += 1;
         }
-        if self.st.borrow().active {
-            self.ensure_pool();
-            self.schedule_visible();
-        }
+        self.set_current_page(current);
     }
 
     pub fn set_active(self: &Rc<Self>, active: bool) {
@@ -306,12 +230,9 @@ impl ThumbStrip {
             c
         };
         if active && changed {
-            self.ensure_pool();
+            self.build_rows();
+            self.reveal_current();
             self.schedule_visible();
-            let cur = self.st.borrow().current_page;
-            if cur >= 0 {
-                self.scroll_row_into_view(cur);
-            }
         }
     }
 
@@ -324,13 +245,13 @@ impl ThumbStrip {
             }
             st.rotation = rot;
             st.cached_lru.clear();
+            let st = &mut *st;
             st.items
                 .iter_mut()
-                .map(|it| {
+                .zip(&st.sizes)
+                .map(|(it, size)| {
                     it.has_texture = false;
-                    let eff_aspect = if rot == 90 || rot == 270 { 1.0 / it.aspect } else { it.aspect };
-                    let h = ((THUMB_W as f64) * eff_aspect).round().clamp(48.0, 260.0) as i32;
-                    (it.pic.clone(), h)
+                    (it.pic.clone(), thumb_height(*size, rot))
                 })
                 .collect()
         };
@@ -338,9 +259,7 @@ impl ThumbStrip {
             pic.set_paintable(Option::<&gdk::Texture>::None);
             pic.set_size_request(THUMB_W, h);
         }
-        if self.st.borrow().active {
-            self.schedule_visible();
-        }
+        self.schedule_visible();
     }
 
     pub fn set_current_page(&self, page: i32) {
@@ -362,75 +281,50 @@ impl ThumbStrip {
             row.add_css_class("thumb-current");
             self.list.select_row(Some(&row));
             if active {
-                self.scroll_row_into_view(page);
+                self.reveal_current();
             }
         }
     }
 
-    fn scroll_row_into_view(&self, page: i32) {
-        let bounds = {
+    fn reveal_current(&self) {
+        let row = {
             let st = self.st.borrow();
-            let Ok(idx) = usize::try_from(page) else { return };
-            let Some(it) = st.items.get(idx) else { return };
-            let Some(bounds) = it.row.compute_bounds(&self.list) else { return };
-            bounds
+            usize::try_from(st.current_page).ok().and_then(|i| st.items.get(i)).map(|it| it.row.clone())
         };
-        let adj = self.widget.vadjustment();
-        let top = bounds.y() as f64;
-        let bot = top + bounds.height() as f64;
-        let sy = adj.value();
-        let vh = adj.page_size();
-        if vh <= 0.0 {
-            return;
-        }
-        if top < sy {
-            adj.set_value((top - 8.0).max(0.0));
-        } else if bot > sy + vh {
-            adj.set_value((bot - vh + 8.0).max(0.0));
+        if let Some(row) = row {
+            super::reveal_row(&self.list, &row);
         }
     }
 
+    /// Forget the document.
     pub fn clear(&self) {
-        self.shutdown();
         {
             let mut st = self.st.borrow_mut();
-            st.uri = None;
-            st.password = None;
-            st.items.clear();
-            st.current_page = -1;
+            *st = ThumbSt { active: st.active, current_page: -1, ..Default::default() };
         }
         self.list.remove_all();
     }
 
-    pub fn shutdown(&self) {
-        let mut st = self.st.borrow_mut();
-        if let Some(p) = st.pool.take() {
-            p.stop();
-        }
-        st.cached_lru.clear();
-        st.generation += 1;
-    }
-
     fn ensure_pool(self: &Rc<Self>) {
-        let (rx, generation) = {
+        let rx = {
             let mut st = self.st.borrow_mut();
             if st.pool.is_some() || st.items.is_empty() {
                 return;
             }
             let Some(uri) = st.uri.clone() else { return };
-            let pool = ThumbPool::new(uri, st.password.clone());
+            let pool = Pool::new(&uri, st.password.clone(), 1);
             let rx = pool.rx.clone();
             st.pool = Some(pool);
-            (rx, st.generation)
+            rx
         };
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            while let Ok(r) = rx.recv().await {
+            while let Ok((job, bitmap)) = rx.recv().await {
                 let Some(t) = weak.upgrade() else { break };
-                if t.st.borrow().generation != generation {
-                    break;
+                if rx.is_closed() {
+                    break; // the strip shows another document by now
                 }
-                t.on_rendered(r);
+                t.on_rendered(job, bitmap);
             }
         });
     }
@@ -496,15 +390,7 @@ impl ThumbStrip {
         }
     }
 
-    fn on_rendered(&self, r: RenderedThumb) {
-        let bytes = glib::Bytes::from_owned(r.data);
-        let tex = gdk::MemoryTexture::new(
-            r.width,
-            r.height,
-            gdk::MemoryFormat::B8g8r8a8Premultiplied,
-            &bytes,
-            r.stride,
-        );
+    fn on_rendered(&self, r: ThumbJob, bitmap: Bitmap) {
         let (target_pic, evicted) = {
             let mut st = self.st.borrow_mut();
             if r.rotation != st.rotation {
@@ -533,7 +419,7 @@ impl ThumbStrip {
             }
             (target_pic, evicted)
         };
-        target_pic.set_paintable(Some(&tex));
+        target_pic.set_paintable(Some(&bitmap.into_texture()));
         for pic in evicted {
             pic.set_paintable(Option::<&gdk::Texture>::None);
         }

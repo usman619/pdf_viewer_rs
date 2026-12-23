@@ -6,7 +6,7 @@ use crate::highlights::{self, HighlightColor, HighlightEntry, HighlightSource};
 pub(super) const HIGHLIGHT_CSS: &str = r#"
 .hl-bar { padding: 4px 8px; }
 .hl-dot { min-width: 12px; min-height: 12px; border-radius: 99px; border: 1px solid alpha(currentColor, 0.25); }
-.hl-swatch { min-width: 18px; min-height: 18px; padding: 0; border-radius: 99px; border: 2px solid transparent; }
+.hl-swatch { min-width: 18px; min-height: 18px; padding: 0; border-radius: 99px; border: 2px solid transparent; background-image: none; }
 .hl-swatch:checked { border-color: @theme_fg_color; }
 .hl-color-btn { min-width: 0; min-height: 0; padding: 4px; }
 .hl-note { font-style: italic; font-size: 0.8em; }
@@ -168,7 +168,7 @@ impl Window {
             .margin_end(16)
             .build();
 
-        let snippet: String = hl.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
+        let snippet: String = pdf::squash(&hl.text).chars().take(72).collect();
         if !snippet.is_empty() {
             box_v.append(
                 &gtk::Label::builder()
@@ -217,17 +217,7 @@ impl Window {
         let save_act = save.clone();
         entry.connect_activate(move |_| save_act.emit_clicked());
 
-        let keys = gtk::EventControllerKey::new();
-        let d_esc = dlg.clone();
-        keys.connect_key_pressed(move |_, k, _, _| {
-            if k == gdk::Key::Escape {
-                d_esc.close();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        dlg.add_controller(keys);
-
+        close_on_escape(&dlg);
         dlg.present();
         entry.grab_focus();
     }
@@ -239,7 +229,7 @@ impl Window {
             .spacing(6)
             .build();
 
-        let clean_text: String = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean_text = pdf::squash(&entry.text);
         let snippet: String = clean_text.chars().take(64).collect();
         let title = if snippet.is_empty() {
             format!("p. {} · Highlight", entry.page + 1)
@@ -388,21 +378,13 @@ impl Window {
             (local, key, tab.password.clone(), tab.name.clone())
         };
 
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some("PDF documents"));
-        filter.add_mime_type("application/pdf");
-        filter.add_suffix("pdf");
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        filters.append(&filter);
-
         let initial_name = highlights::suggested_export_name(&display_name);
         let mut builder = gtk::FileDialog::builder()
             .title("Save Copy with Highlights")
             .modal(true)
             .initial_name(&initial_name)
-            .filters(&filters);
-        let cache_dir = glib::user_cache_dir().join("pdfv").join("docs");
-        if !local.starts_with(&cache_dir)
+            .filters(&open::pdf_filters());
+        if !local.starts_with(loader::cache_dir())
             && let Some(parent) = local.parent()
         {
             builder = builder.initial_folder(&gio::File::for_path(parent));

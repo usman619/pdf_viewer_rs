@@ -4,6 +4,27 @@ use super::*;
 
 type RowAction = Rc<dyn Fn(&Rc<Window>)>;
 
+/// Contents entry for `page`: the first one starting on it, else the last one
+/// that starts before it.
+fn current_section(outline: &[Option<pdf::Dest>], page: i32) -> Option<usize> {
+    let starts = || outline.iter().enumerate().filter_map(|(i, d)| d.map(|d| (i, d.page)));
+    starts().find(|&(_, p)| p == page).or_else(|| starts().filter(|&(_, p)| p < page).max_by_key(|&(i, p)| (p, i))).map(|(i, _)| i)
+}
+
+/// Scroll a list so that `row` is visible.
+pub(super) fn reveal_row(list: &gtk::ListBox, row: &gtk::ListBoxRow) {
+    let (Some(adj), Some(b)) = (list.adjustment(), row.compute_bounds(list)) else { return };
+    let (top, bottom, view) = (b.y() as f64, (b.y() + b.height()) as f64, adj.page_size());
+    if view <= 0.0 {
+        return;
+    }
+    if top < adj.value() {
+        adj.set_value(top - 8.0);
+    } else if bottom > adj.value() + view {
+        adj.set_value(bottom - view + 8.0);
+    }
+}
+
 impl Window {
     // ------------------------------------------------------------ sidebar
 
@@ -18,12 +39,31 @@ impl Window {
             .build()
     }
 
-    pub(super) fn build_outline(&self, doc: &poppler::Document) {
+    /// Bring the visible sidebar pane up to date. Contents and thumbnails are
+    /// built only when they are actually shown.
+    pub(super) fn sync_sidebar(&self) {
+        let pane = self.sidebar_stack.visible_child_name().filter(|_| self.sidebar.is_visible());
+        self.thumbs.set_active(pane.as_deref() == Some("thumbs"));
+        if pane.as_deref() == Some("outline") && std::mem::take(&mut self.st.borrow_mut().outline_stale) {
+            self.build_outline();
+            self.mark_current_section();
+        }
+    }
+
+    /// The active document changed: rebuild the contents list when next shown.
+    pub(super) fn invalidate_outline(&self) {
         self.outline_list.remove_all();
-        let items = pdf::outline(doc);
+        let mut st = self.st.borrow_mut();
+        st.outline.clear();
+        st.outline_stale = true;
+    }
+
+    fn build_outline(&self) {
+        let _t = Timer::new("build outline");
+        let Some(doc) = self.active_view().document() else { return };
+        let items = pdf::outline(&doc);
         if items.is_empty() {
-            let l = gtk::Label::builder().label("This document has no table of contents").wrap(true).css_classes(["dim-label"]).margin_top(12).build();
-            self.outline_list.append(&l);
+            self.outline_list.append(&Self::placeholder("This document has no table of contents"));
         }
         let mut dests = Vec::with_capacity(items.len());
         for it in items {
@@ -34,9 +74,34 @@ impl Window {
             self.outline_list.append(&label);
             dests.push(it.dest);
         }
-        if let Some(tab) = self.st.borrow_mut().active_mut() {
-            tab.outline = dests;
+        self.st.borrow_mut().outline = dests;
+    }
+
+    /// Select the contents entry the current page belongs to.
+    pub(super) fn mark_current_section(&self) {
+        let page = self.active_view().current_page();
+        let chosen = self.outline_list.selected_row().map(|r| r.index() as usize);
+        let best = {
+            let st = self.st.borrow();
+            let on = |i: usize| st.outline.get(i).copied().flatten().map(|d| d.page);
+            // Several entries may start on one page: keep the one just clicked.
+            if chosen.and_then(on) == Some(page) {
+                return;
+            }
+            current_section(&st.outline, page)
+        };
+        match best.and_then(|i| self.outline_list.row_at_index(i as i32)) {
+            Some(row) => {
+                self.outline_list.select_row(Some(&row));
+                reveal_row(&self.outline_list, &row);
+            }
+            None => self.outline_list.unselect_all(),
         }
+    }
+
+    fn placeholder(text: &str) -> gtk::ListBoxRow {
+        let l = gtk::Label::builder().label(text).wrap(true).css_classes(["dim-label"]).margin_top(12).build();
+        gtk::ListBoxRow::builder().child(&l).activatable(false).selectable(false).build()
     }
 
     pub(super) fn list_row(self: &Rc<Self>, text: &str, on_delete: impl Fn(&Rc<Self>) + 'static) -> gtk::Box {
@@ -63,7 +128,7 @@ impl Window {
         let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         let bms = store::doc(&key).bookmarks;
         if bms.is_empty() {
-            self.bm_list.append(&gtk::Label::builder().label("No bookmarks yet (Ctrl+D)").css_classes(["dim-label"]).margin_top(12).build());
+            self.bm_list.append(&Self::placeholder("No bookmarks yet (Ctrl+D)"));
         }
         for (i, b) in bms.iter().enumerate() {
             let k = key.clone();
@@ -85,16 +150,10 @@ impl Window {
             .active_view()
             .document()
             .and_then(|d| d.page(page))
-            .and_then(|p| {
+            .map(|p| {
                 let (w, h) = p.size();
-                let mut r = poppler::Rectangle::new();
-                r.set_x1(0.0);
-                r.set_x2(w);
-                r.set_y1(y);
-                r.set_y2((y + 60.0).min(h));
-                p.selected_text(poppler::SelectionStyle::Line, &mut r)
+                pdf::text_in(&p, RectF::new(0.0, y, w, (y + 60.0).min(h)), poppler::SelectionStyle::Line)
             })
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
         let snippet: String = snippet.chars().take(48).collect();
         let label = if snippet.is_empty() { format!("Page {}", page + 1) } else { format!("p. {} · {}", page + 1, snippet) };
@@ -119,13 +178,7 @@ impl Window {
         };
         self.active_view().set_highlights(entries.iter().map(|e| e.to_view()).collect());
         if entries.is_empty() {
-            self.hl_list.append(
-                &gtk::Label::builder()
-                    .label("Select text and press Ctrl+H")
-                    .css_classes(["dim-label"])
-                    .margin_top(12)
-                    .build(),
-            );
+            self.hl_list.append(&Self::placeholder("Select text and press Ctrl+H"));
         }
         for entry in &entries {
             self.hl_list.append(&self.highlight_row(entry));
@@ -202,7 +255,7 @@ impl Window {
             .map(|s| s.2)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.search_entry.text().to_string());
-        let q = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let q = pdf::squash(&text);
         if q.is_empty() {
             self.toast("Select some text to search the web");
             return;
@@ -210,5 +263,24 @@ impl Window {
         let q: String = q.chars().take(300).collect();
         let url = store::settings().search_url.replace("%s", &glib::Uri::escape_string(&q, None, false));
         gtk::UriLauncher::new(&url).launch(Some(&self.win), gio::Cancellable::NONE, |_| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_section_follows_the_page() {
+        let d = |page| Some(pdf::Dest { page, y: None });
+        // Chapter and its first section share page 2; one entry has no target.
+        let outline = [d(0), d(2), d(2), None, d(7)];
+        assert_eq!(current_section(&outline, 0), Some(0));
+        assert_eq!(current_section(&outline, 1), Some(0));
+        assert_eq!(current_section(&outline, 2), Some(1));
+        assert_eq!(current_section(&outline, 5), Some(2));
+        assert_eq!(current_section(&outline, 9), Some(4));
+        assert_eq!(current_section(&[d(3)], 1), None);
+        assert_eq!(current_section(&[], 1), None);
     }
 }

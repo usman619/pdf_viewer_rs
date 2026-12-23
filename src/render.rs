@@ -1,41 +1,61 @@
-//! Background page rasterizer. Each worker thread owns its own poppler
-//! Document so rendering never blocks the UI thread.
+//! Background rasterizers. Each worker thread owns its own poppler Document,
+//! so rendering never blocks the UI thread. Used for pages and thumbnails.
 
+use gtk::{gdk, prelude::*};
 use std::collections::{HashSet, VecDeque};
+use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex};
 
-#[derive(Clone, Copy, Debug)]
-pub struct Job {
-    pub page: i32,
-    /// Device pixels per PDF point.
-    pub scale: f64,
+/// Something a [`Pool`] can render.
+pub trait Job: Copy + Send + 'static {
+    /// Identifies identical work, so it is never rendered twice at once.
+    type Key: Eq + Hash + Send;
+    fn page(&self) -> i32;
+    fn key(&self) -> Self::Key;
+    fn render(&self, page: &poppler::Page) -> Option<Bitmap>;
 }
 
-pub struct Rendered {
-    pub page: i32,
-    /// The scale that was requested (the effective one may be capped for huge pages).
-    pub scale: f64,
-    pub width: i32,
-    pub height: i32,
+/// Opaque BGRA pixels on a white background.
+pub struct Bitmap {
+    width: i32,
+    height: i32,
     pub stride: usize,
     pub data: Vec<u8>,
 }
 
-#[derive(Default)]
-struct Queue {
-    jobs: VecDeque<Job>,
-    in_flight: HashSet<i32>,
+impl Bitmap {
+    /// Paint a white `width`×`height` surface with `draw`.
+    pub fn paint(width: i32, height: i32, draw: impl FnOnce(&cairo::Context)) -> Option<Self> {
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+        {
+            let cr = cairo::Context::new(&surf).ok()?;
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().ok()?;
+            draw(&cr);
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let data = surf.data().ok()?.to_vec();
+        Some(Self { width, height, stride, data })
+    }
+
+    pub fn into_texture(self) -> gdk::Texture {
+        let bytes = glib::Bytes::from_owned(self.data);
+        gdk::MemoryTexture::new(self.width, self.height, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, self.stride).upcast()
+    }
+}
+
+struct Queue<J: Job> {
+    jobs: VecDeque<J>,
+    in_flight: HashSet<J::Key>,
     stop: bool,
 }
 
-struct Shared {
-    q: Mutex<Queue>,
-    cv: Condvar,
-}
+type Shared<J> = Arc<(Mutex<Queue<J>>, Condvar)>;
 
-pub struct RenderPool {
-    shared: Arc<Shared>,
-    pub rx: async_channel::Receiver<Rendered>,
+pub struct Pool<J: Job> {
+    shared: Shared<J>,
+    pub rx: async_channel::Receiver<(J, Bitmap)>,
 }
 
 static OPEN_LOCK: Mutex<()> = Mutex::new(());
@@ -47,12 +67,10 @@ pub fn open_doc(uri: &str, password: Option<&str>) -> Result<poppler::Document, 
     poppler::Document::from_file(uri, password)
 }
 
-/// Upper bound for a single page bitmap (~96 MB at 4 bytes/px).
-const MAX_PIXELS: f64 = 24.0e6;
-
-impl RenderPool {
+impl<J: Job> Pool<J> {
     pub fn new(uri: &str, password: Option<String>, threads: usize) -> Self {
-        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), cv: Condvar::new() });
+        let queue = Queue { jobs: VecDeque::new(), in_flight: HashSet::new(), stop: false };
+        let shared: Shared<J> = Arc::new((Mutex::new(queue), Condvar::new()));
         let (tx, rx) = async_channel::unbounded();
         for i in 0..threads.max(1) {
             let shared = shared.clone();
@@ -68,77 +86,85 @@ impl RenderPool {
     }
 
     /// Replace the pending queue with a new prioritized list.
-    pub fn set_jobs(&self, jobs: Vec<Job>) {
-        let mut q = self.shared.q.lock().unwrap();
-        q.jobs.clear();
-        q.jobs.extend(jobs);
-        drop(q);
-        self.shared.cv.notify_all();
+    pub fn set_jobs(&self, jobs: Vec<J>) {
+        let (q, cv) = &*self.shared;
+        q.lock().unwrap().jobs = jobs.into();
+        cv.notify_all();
     }
+}
 
-    pub fn stop(&self) {
-        let mut q = self.shared.q.lock().unwrap();
+impl<J: Job> Drop for Pool<J> {
+    fn drop(&mut self) {
+        let (q, cv) = &*self.shared;
+        let mut q = q.lock().unwrap();
         q.stop = true;
         q.jobs.clear();
         drop(q);
-        self.shared.cv.notify_all();
+        cv.notify_all();
         self.rx.close();
     }
 }
 
-impl Drop for RenderPool {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn worker(uri: String, password: Option<String>, shared: Arc<Shared>, tx: async_channel::Sender<Rendered>) {
+fn worker<J: Job>(uri: String, password: Option<String>, shared: Shared<J>, tx: async_channel::Sender<(J, Bitmap)>) {
     let Ok(doc) = open_doc(&uri, password.as_deref()) else { return };
+    let (queue, cv) = &*shared;
     loop {
         let job = {
-            let mut q = shared.q.lock().unwrap();
+            let mut q = queue.lock().unwrap();
             loop {
                 if q.stop {
                     return;
                 }
                 match q.jobs.pop_front() {
-                    Some(j) if q.in_flight.contains(&j.page) => continue,
-                    Some(j) => {
-                        q.in_flight.insert(j.page);
-                        break j;
-                    }
-                    None => q = shared.cv.wait(q).unwrap(),
+                    Some(j) if !q.in_flight.insert(j.key()) => continue,
+                    Some(j) => break j,
+                    None => q = cv.wait(q).unwrap(),
                 }
             }
         };
-        let out = render(&doc, job);
-        shared.q.lock().unwrap().in_flight.remove(&job.page);
+        let out = doc.page(job.page()).and_then(|p| job.render(&p));
+        queue.lock().unwrap().in_flight.remove(&job.key());
         if let Some(out) = out
-            && tx.send_blocking(out).is_err() {
-                return;
-            }
+            && tx.send_blocking((job, out)).is_err()
+        {
+            return;
+        }
     }
 }
 
-fn render(doc: &poppler::Document, job: Job) -> Option<Rendered> {
-    let page = doc.page(job.page)?;
-    let (pw, ph) = page.size();
-    let mut s = job.scale;
-    if pw * ph * s * s > MAX_PIXELS {
-        s = (MAX_PIXELS / (pw * ph)).sqrt();
+/// Upper bound for a single page bitmap (~96 MB at 4 bytes/px).
+pub const MAX_PIXELS: f64 = 24.0e6;
+
+/// Render a whole page for the document canvas.
+#[derive(Clone, Copy)]
+pub struct PageJob {
+    pub page: i32,
+    /// Device pixels per PDF point (the effective scale is capped for huge pages).
+    pub scale: f64,
+}
+
+impl Job for PageJob {
+    type Key = (i32, u64);
+
+    fn page(&self) -> i32 {
+        self.page
     }
-    let w = (pw * s).ceil().max(1.0) as i32;
-    let h = (ph * s).ceil().max(1.0) as i32;
-    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
-    {
-        let cr = cairo::Context::new(&surf).ok()?;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.paint().ok()?;
-        cr.scale(s, s);
-        page.render(&cr);
+
+    fn key(&self) -> Self::Key {
+        (self.page, self.scale.to_bits())
     }
-    surf.flush();
-    let stride = surf.stride() as usize;
-    let data = surf.data().ok()?.to_vec();
-    Some(Rendered { page: job.page, scale: job.scale, width: w, height: h, stride, data })
+
+    fn render(&self, page: &poppler::Page) -> Option<Bitmap> {
+        let t0 = std::time::Instant::now();
+        let (pw, ph) = page.size();
+        let s = self.scale.min((MAX_PIXELS / (pw * ph)).sqrt());
+        let out = Bitmap::paint((pw * s).ceil().max(1.0) as i32, (ph * s).ceil().max(1.0) as i32, |cr| {
+            cr.scale(s, s);
+            page.render(cr);
+        });
+        crate::debug::log("render", || {
+            format!("page {} scale {:.3} in {:.1} ms", self.page + 1, self.scale, t0.elapsed().as_secs_f64() * 1000.0)
+        });
+        out
+    }
 }

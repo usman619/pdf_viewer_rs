@@ -13,7 +13,6 @@ pub(super) struct Tab {
     pub doc_title: Option<String>,
     pub local: Option<PathBuf>,
     pub password: Option<String>,
-    pub outline: Vec<Option<pdf::Dest>>,
     pub pdf_highlights: Vec<pdf::PdfHighlight>,
     pub hl_entries: Vec<crate::highlights::HighlightEntry>,
     pub load_cancel: Option<gio::Cancellable>,
@@ -174,7 +173,6 @@ impl Window {
             doc_title: None,
             local: None,
             password: None,
-            outline: vec![],
             pdf_highlights: vec![],
             hl_entries: vec![],
             load_cancel: None,
@@ -207,6 +205,7 @@ impl Window {
                     t.page_entry.set_text(&(p + 1).to_string());
                 }
                 t.thumbs.set_current_page(p);
+                t.mark_current_section();
             }
         }));
         let w = self.weak();
@@ -252,6 +251,7 @@ impl Window {
     }
 
     pub(super) fn switch_tab(self: &Rc<Self>, id: u64) {
+        let _t = Timer::new("switch tab");
         let old_id = self.active_tab_id();
         if old_id == id {
             return;
@@ -355,8 +355,7 @@ impl Window {
         self.word_btn.set_active(word);
         self.regex_btn.set_active(regex);
         self.st.borrow_mut().suppress_search = false;
-        self.update_count();
-        self.refresh_results_list();
+        self.show_results();
 
         // Refresh sidebar for active tab.
         let (local, password, crop_margins) = {
@@ -368,24 +367,16 @@ impl Window {
                 })
                 .unwrap_or((None, None, false))
         };
-        if let Some(a) = self.win.lookup_action("crop-margins").and_then(|a| a.downcast::<gio::SimpleAction>().ok()) {
-            a.set_state(&crop_margins.to_variant());
-        }
-        if let Some(doc) = view.document() {
-            self.build_outline(&doc);
-            if let Some(local) = local {
-                let uri = gio::File::for_path(&local).uri();
-                self.thumbs.load(uri.as_str(), password, &doc, view.rotation());
-                self.thumbs.set_current_page(view.current_page());
-                self.sync_thumbs_active();
-            }
+        self.set_state("crop-margins", crop_margins);
+        if let Some(local) = local {
+            let uri = gio::File::for_path(&local).uri();
+            self.thumbs.load(uri.as_str(), password, view.page_sizes(), view.rotation());
+            self.thumbs.set_current_page(view.current_page());
         } else {
-            self.outline_list.remove_all();
             self.thumbs.clear();
-            if let Some(tab) = self.st.borrow_mut().active_mut() {
-                tab.outline.clear();
-            }
         }
+        self.invalidate_outline();
+        self.sync_sidebar();
         self.refresh_bookmarks();
         self.refresh_highlights();
         self.update_doc_actions();
@@ -452,9 +443,10 @@ impl Window {
         }
     }
 
-    /// Open a file: if already open in a tab, switch to it; if the current tab
-    /// is empty, reuse it; otherwise open in a new tab.
-    pub fn open_in_tab(self: &Rc<Self>, file: gio::File) {
+    /// Open any gio::File (local path, file:// or gvfs URI like google-drive://):
+    /// if already open in a tab, switch to it; if the current tab is empty,
+    /// reuse it; otherwise open in a new tab.
+    pub fn open(self: &Rc<Self>, file: gio::File) {
         let uri = file.uri().to_string();
         if let Some(existing) = self.st.borrow().find_by_key(&uri) {
             self.switch_tab(existing);

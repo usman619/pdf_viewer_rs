@@ -2,9 +2,10 @@
 //! vertically, draws pre-rendered GPU textures for visible pages only, and
 //! handles smooth scrolling, zoom, selection, links and overlays.
 
+use crate::debug::{log, Timer};
 use crate::highlights::ViewHighlight;
 use crate::pdf::{self, Dest, Link, LinkTarget, RectF};
-use crate::render::{Job, RenderPool, Rendered};
+use crate::render::{Bitmap, PageJob, Pool, MAX_PIXELS};
 use crate::store::LayoutMode;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
@@ -33,31 +34,12 @@ const KEY_STEP: f64 = 70.0;
 /// 100% zoom = 96 dpi.
 pub const DPI_SCALE: f64 = 96.0 / 72.0;
 
-fn debug() -> bool {
-    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *D.get_or_init(|| std::env::var_os("PDFV_DEBUG").is_some())
-}
+/// Search hits as (page, box), sorted by page; shared with the find bar.
+pub type Hits = Rc<RefCell<Vec<(i32, RectF)>>>;
 
-fn dbg_t() -> f64 {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
-}
-
-/// Debug helper: logs sections slower than 4 ms when PDFV_DEBUG is set.
-struct Timer(&'static str, std::time::Instant);
-impl Timer {
-    fn new(n: &'static str) -> Self {
-        Timer(n, std::time::Instant::now())
-    }
-}
-impl Drop for Timer {
-    fn drop(&mut self) {
-        let e = self.1.elapsed().as_secs_f64() * 1000.0;
-        if e > 4.0 && debug() {
-            eprintln!("[pdfv] {} took {:.1} ms", self.0, e);
-        }
-    }
-}
+/// Pixels kept rendered around the viewport (~128 MB). Zoomed far in, only the
+/// visible pages and the next one are kept.
+const PIXEL_BUDGET: f64 = 32.0e6;
 
 pub struct Selection {
     pub page: i32,
@@ -99,13 +81,12 @@ pub struct State {
     zoom: f64,
     fit_width: bool,
     cache: HashMap<i32, (f64, gdk::Texture)>,
-    pool: Option<RenderPool>,
-    pool_gen: u64,
+    pool: Option<Pool<PageJob>>,
     theme: EffectiveTheme,
     brightness: f64,
     contrast: f64,
     jumps: jumps::JumpHistory,
-    hits: Rc<Vec<(i32, RectF)>>,
+    hits: Hits,
     cur_hit: Option<usize>,
     highlights: Vec<ViewHighlight>,
     selection: Option<Selection>,
@@ -137,6 +118,8 @@ pub struct State {
     wheel_unit: bool,
     alloc: (i32, i32),
     cursor: &'static str,
+    /// Last plain click (time, x, y, count), for double / triple click.
+    click: (i64, f64, f64, u32),
 }
 
 impl Default for State {
@@ -163,12 +146,11 @@ impl Default for State {
             fit_width: true,
             cache: HashMap::new(),
             pool: None,
-            pool_gen: 0,
             theme: EffectiveTheme::Light,
             brightness: 0.0,
             contrast: 1.0,
             jumps: jumps::JumpHistory::default(),
-            hits: Rc::new(vec![]),
+            hits: Hits::default(),
             cur_hit: None,
             highlights: vec![],
             selection: None,
@@ -196,6 +178,7 @@ impl Default for State {
             wheel_unit: true,
             alloc: (0, 0),
             cursor: "default",
+            click: (0, 0.0, 0.0, 0),
         }
     }
 }
@@ -267,9 +250,7 @@ mod imp {
             while let Some(c) = self.obj().first_child() {
                 c.unparent();
             }
-            if let Some(p) = self.st.borrow_mut().pool.take() {
-                p.stop();
-            }
+            self.st.borrow_mut().pool = None;
         }
     }
 
@@ -357,13 +338,11 @@ impl PdfView {
     // ---------------------------------------------------------------- document
 
     pub fn load(&self, uri: &str, password: Option<String>, doc: poppler::Document, restore: Option<(i32, f64)>, zoom: Option<f64>) {
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 2);
-        let pool = RenderPool::new(uri, password.clone(), threads);
-        let rx = pool.rx.clone();
-        let generation = {
+        let _t = Timer::new("  view load");
+        {
             let mut st = self.st_mut();
-            if let Some(old) = st.pool.take() {
-                old.stop();
+            if let Some(id) = st.render_timer.take() {
+                id.remove();
             }
             if let Some(c) = st.crop_cancel.take() {
                 c.store(true, Ordering::Relaxed);
@@ -383,7 +362,7 @@ impl PdfView {
             st.jumps.clear();
             st.cache.clear();
             st.links.clear();
-            st.hits = Rc::new(vec![]);
+            st.hits = Hits::default();
             st.cur_hit = None;
             st.highlights.clear();
             st.selection = None;
@@ -399,25 +378,9 @@ impl PdfView {
                 }
                 None => st.fit_width = true,
             }
-            let w = st.alloc.0 as f64;
-            if st.fit_width && w > 0.0 {
-                st.zoom = st.fit_zoom(w);
-            }
-            st.relayout(w);
-            st.pool = Some(pool);
-            st.pool_gen += 1;
-            st.pool_gen
-        };
-        let weak = self.downgrade();
-        glib::spawn_future_local(async move {
-            while let Ok(r) = rx.recv().await {
-                let Some(v) = weak.upgrade() else { break };
-                if v.st().pool_gen != generation {
-                    break;
-                }
-                v.on_rendered(r);
-            }
-        });
+            st.refit();
+        }
+        self.start_pool();
         self.queue_allocate();
         self.queue_draw();
         self.emit_zoom();
@@ -427,14 +390,16 @@ impl PdfView {
     pub fn document(&self) -> Option<poppler::Document> {
         self.st().doc.clone()
     }
+    /// Page sizes in PDF points.
+    pub fn page_sizes(&self) -> Vec<(f64, f64)> {
+        self.st().sizes.clone()
+    }
     pub fn n_pages(&self) -> i32 {
         self.st().n()
     }
     pub fn shutdown(&self) {
         let mut st = self.st_mut();
-        if let Some(p) = st.pool.take() {
-            p.stop();
-        }
+        st.pool = None;
         if let Some(c) = st.crop_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
@@ -444,10 +409,7 @@ impl PdfView {
     pub fn suspend_rendering(&self) {
         let mut st = self.st_mut();
         st.cache.clear();
-        if let Some(p) = st.pool.take() {
-            p.stop();
-        }
-        st.pool_gen += 1;
+        st.pool = None;
         if let Some(id) = st.render_timer.take() {
             id.remove();
         }
@@ -455,103 +417,110 @@ impl PdfView {
 
     /// Restart worker threads and render visible pages when a tab becomes active again.
     pub fn resume_rendering(&self) {
-        let (rx, generation) = {
-            let mut st = self.st_mut();
-            if st.pool.is_some() || st.doc.is_none() {
-                return;
-            }
-            let Some(uri) = st.doc_uri.clone() else { return };
-            let password = st.doc_password.clone();
-            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 2);
-            let pool = RenderPool::new(&uri, password, threads);
-            let rx = pool.rx.clone();
-            st.pool = Some(pool);
-            st.pool_gen += 1;
-            (rx, st.pool_gen)
-        };
-        let weak = self.downgrade();
-        glib::spawn_future_local(async move {
-            while let Ok(r) = rx.recv().await {
-                let Some(v) = weak.upgrade() else { break };
-                if v.st().pool_gen != generation {
-                    break;
-                }
-                v.on_rendered(r);
-            }
-        });
+        if self.st().pool.is_some() || self.st().doc.is_none() {
+            return;
+        }
+        self.start_pool();
         self.schedule_renders();
         self.queue_draw();
     }
 
-    fn on_rendered(&self, r: Rendered) {
+    fn start_pool(&self) {
+        let rx = {
+            let mut st = self.st_mut();
+            let Some(uri) = st.doc_uri.clone() else { return };
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(2);
+            let pool = Pool::new(&uri, st.doc_password.clone(), threads);
+            let rx = pool.rx.clone();
+            st.pool = Some(pool); // a previous pool stops and closes its channel
+            rx
+        };
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok((job, bitmap)) = rx.recv().await {
+                let Some(v) = weak.upgrade() else { break };
+                if rx.is_closed() {
+                    break; // left over from a pool that was replaced
+                }
+                v.on_rendered(job, bitmap);
+            }
+        });
+    }
+
+    fn on_rendered(&self, job: PageJob, bitmap: Bitmap) {
         let _t = Timer::new("on_rendered");
+        let target = self.st().zoom * self.scale_factor() as f64;
         {
             let mut st = self.st_mut();
-            let (sy, vh) = (self.scroll_pos().1, st.alloc.1 as f64);
-            let (first, last) = st.visible_range(sy, vh);
-            if r.page < first - 4 || r.page > last + 4 {
+            let (first, last) = st.visible_range(self.scroll_pos().1, st.alloc.1 as f64);
+            if job.page < first - 4 || job.page > last + 4 {
                 return;
             }
-            let bytes = glib::Bytes::from_owned(r.data);
-            let tex = gdk::MemoryTexture::new(
-                r.width,
-                r.height,
-                gdk::MemoryFormat::B8g8r8a8Premultiplied,
-                &bytes,
-                r.stride,
-            );
-            st.cache.insert(r.page, (r.scale, tex.upcast()));
+            // Two scales of one page may finish out of order: keep the better one.
+            let off = |s: f64| (s / target - 1.0).abs();
+            if st.cache.get(&job.page).is_some_and(|(s, _)| off(*s) <= off(job.scale)) {
+                return;
+            }
+            st.cache.insert(job.page, (job.scale, bitmap.into_texture()));
         }
         self.queue_draw();
     }
 
+    /// Queue the visible pages and their neighbours. While the zoom is still
+    /// changing (`render_timer` armed) only pages without any texture are
+    /// rendered; existing textures are scaled until the zoom settles.
     fn schedule_renders(&self) {
-        self.schedule_renders_mode(false);
-    }
-
-    /// `missing_only`: while zooming, only render pages that have no texture
-    /// at all; existing textures are scaled until the zoom settles.
-    fn schedule_renders_mode(&self, missing_only: bool) {
         let sf = self.scale_factor() as f64;
         let sy = self.scroll_pos().1;
         let mut st = self.st_mut();
         if st.pool.is_none() || st.sizes.is_empty() {
             return;
         }
+        let settling = st.render_timer.is_some();
         let target = st.zoom * sf;
         let (first, last) = st.visible_range(sy, st.alloc.1 as f64);
-        let n = st.n();
-        let order = (first..=last).chain([first - 1, last + 1, last + 2]).filter(|&i| i >= 0 && i < n);
-        let jobs: Vec<Job> = order
+        // The next page always, further neighbours while they fit the budget.
+        let mut keep: Vec<i32> = (first..=last).collect();
+        let visible = keep.len();
+        let mut used: f64 = keep.iter().map(|&i| st.page_pixels(i, target)).sum();
+        for i in [last + 1, first - 1, last + 2, last + 3, first - 2, first - 3] {
+            if i < 0 || i >= st.n() {
+                continue;
+            }
+            used += st.page_pixels(i, target);
+            if i == last + 1 || used <= PIXEL_BUDGET {
+                keep.push(i);
+            }
+        }
+        let jobs: Vec<PageJob> = keep
+            .iter()
+            .take(visible + 3)
             .filter(|i| match st.cache.get(i) {
-                Some(_) if missing_only => false,
-                Some((s, _)) => (s / target - 1.0).abs() > 0.02,
+                Some((s, _)) => !settling && (s / target - 1.0).abs() > 0.02,
                 None => true,
             })
-            .map(|page| Job { page, scale: target })
+            .map(|&page| PageJob { page, scale: target })
             .collect();
-        st.cache.retain(|&p, _| p >= first - 3 && p <= last + 3);
+        st.cache.retain(|p, _| keep.contains(p));
         if let Some(pool) = &st.pool {
             pool.set_jobs(jobs);
         }
     }
 
-    /// Re-render sharp after zooming settles; meanwhile old textures are scaled.
-    fn schedule_renders_debounced(&self) {
-        self.schedule_renders_mode(true);
+    /// The zoom has just changed: hold off sharp re-rendering until it has
+    /// been stable for a moment.
+    fn defer_sharp_renders(&self) {
         if let Some(id) = self.st_mut().render_timer.take() {
             id.remove();
         }
         let weak = self.downgrade();
         let id = glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-            if let Some(v) = weak.upgrade() {
-                v.st_mut().render_timer = None;
-                if v.st().zoom_target.is_none() {
-                    v.schedule_renders();
-                } else {
-                    v.schedule_renders_debounced();
-                }
+            let Some(v) = weak.upgrade() else { return };
+            v.st_mut().render_timer = None;
+            if v.st().zoom_target.is_some() {
+                v.defer_sharp_renders();
             }
+            v.schedule_renders();
         });
         self.st_mut().render_timer = Some(id);
     }
@@ -570,10 +539,10 @@ impl PdfView {
         {
             let mut st = self.st_mut();
             st.alloc = (w, h);
-            if st.fit_width && !st.sizes.is_empty() {
-                st.zoom = st.fit_zoom(w as f64);
-            }
-            st.relayout(w as f64);
+            st.refit();
+        }
+        if !self.st().cache.is_empty() && (self.st().zoom - old_zoom).abs() > 1e-9 {
+            self.defer_sharp_renders(); // window or sidebar being resized
         }
         self.configure_adjustments();
         let restore = if w > 0 && h > 0 { self.st_mut().restore.take() } else { None };
@@ -588,12 +557,7 @@ impl PdfView {
             self.set_scroll(0.0, y);
         } else if let Some(a) = anchor
             && (old_alloc.0 != w || (old_zoom - zoom).abs() > 1e-9) {
-                if debug() {
-                    eprintln!(
-                        "[pdfv {:7.3}] allocate {old_alloc:?} -> ({w},{h}) zoom {old_zoom:.3} -> {zoom:.3} anchor page {} ({:.0},{:.0})",
-                        dbg_t(), a.0, a.1, a.2
-                    );
-                }
+                log("pdfv", || format!("allocate {old_alloc:?} -> ({w},{h}) zoom {old_zoom:.3} -> {zoom:.3} anchor page {} ({:.0},{:.0})", a.0, a.1, a.2));
                 self.apply_anchor(a, w as f64 / 2.0, 0.0);
             }
         let mut c = self.first_child();
@@ -646,7 +610,7 @@ impl PdfView {
     }
 
     fn update_page(&self) {
-        let (sy, _) = (self.scroll_pos().1, 0);
+        let sy = self.scroll_pos().1;
         let page = {
             let mut st = self.st_mut();
             if st.sizes.is_empty() {
@@ -734,16 +698,7 @@ impl PdfView {
                 return;
             }
             let p = page.clamp(0, st.n() - 1);
-            let mut switched = false;
-            if st.layout_mode == LayoutMode::SinglePage && st.single_page != p {
-                st.single_page = p;
-                let w = st.alloc.0 as f64;
-                if st.fit_width && w > 0.0 {
-                    st.zoom = st.fit_zoom(w);
-                }
-                st.relayout(w);
-                switched = true;
-            }
+            let switched = st.show_single_page(p);
             let (_, py, _, _) = st.page_rect(p);
             let target_y = match y_pt {
                 Some(y) => {
@@ -764,10 +719,7 @@ impl PdfView {
             self.configure_adjustments();
             self.st_mut().target = None;
             self.set_scroll(0.0, y);
-            self.queue_draw();
-            self.schedule_renders();
-            self.update_page();
-            self.emit_zoom();
+            self.after_relayout(true);
             return;
         }
         let x = self.scroll_pos().0;
@@ -796,27 +748,17 @@ impl PdfView {
         self.emit_history();
     }
 
-    pub fn jump_back(&self) -> bool {
+    /// Move through the jump history: back (`true`) or forward.
+    pub fn jump(&self, back: bool) {
         let (page, _, y) = self.top_point();
-        let dest = self.st_mut().jumps.back(jumps::JumpPos { page, y });
+        let here = jumps::JumpPos { page, y };
+        let dest = {
+            let mut st = self.st_mut();
+            if back { st.jumps.back(here) } else { st.jumps.forward(here) }
+        };
         self.emit_history();
         if let Some(d) = dest {
             self.scroll_to_page_impl(d.page, Some(d.y), false, 0.0);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn jump_forward(&self) -> bool {
-        let (page, _, y) = self.top_point();
-        let dest = self.st_mut().jumps.forward(jumps::JumpPos { page, y });
-        self.emit_history();
-        if let Some(d) = dest {
-            self.scroll_to_page_impl(d.page, Some(d.y), false, 0.0);
-            true
-        } else {
-            false
         }
     }
 
@@ -846,24 +788,11 @@ impl PdfView {
             if page < 0 || page >= st.n() {
                 return;
             }
-            if st.layout_mode == LayoutMode::SinglePage && st.single_page != page {
-                st.single_page = page;
-                let w = st.alloc.0 as f64;
-                if st.fit_width && w > 0.0 {
-                    st.zoom = st.fit_zoom(w);
-                }
-                st.relayout(w);
-                true
-            } else {
-                false
-            }
+            st.show_single_page(page)
         };
         if switched {
             self.configure_adjustments();
-            self.queue_draw();
-            self.schedule_renders();
-            self.update_page();
-            self.emit_zoom();
+            self.after_relayout(true);
         }
         let (sx, sy) = self.scroll_pos();
         let (tx, ty) = {
@@ -900,15 +829,16 @@ impl PdfView {
         let zoom_changed = {
             let mut st = self.st_mut();
             let old_z = st.zoom;
-            let w = st.alloc.0 as f64;
-            if st.fit_width && w > 0.0 {
-                st.zoom = st.fit_zoom(w);
-            }
-            st.relayout(w);
+            st.refit();
             (st.zoom - old_z).abs() > 1e-9
         };
         self.configure_adjustments();
         self.apply_anchor(anchor, cx, cy);
+        self.after_relayout(zoom_changed);
+    }
+
+    /// Refresh everything that depends on page positions.
+    fn after_relayout(&self, zoom_changed: bool) {
         self.queue_draw();
         self.schedule_renders();
         self.update_page();
@@ -1059,7 +989,7 @@ impl PdfView {
         self.queue_draw();
     }
 
-    pub fn set_hits(&self, hits: Rc<Vec<(i32, RectF)>>, cur: Option<usize>) {
+    pub fn set_hits(&self, hits: Hits, cur: Option<usize>) {
         let mut st = self.st_mut();
         st.hits = hits;
         st.cur_hit = cur;
@@ -1078,16 +1008,8 @@ impl PdfView {
         st.highlights.iter().rposition(|h| h.page == p && h.rects.iter().any(|r| r.contains(px, py)))
     }
 
-    pub fn set_tts(&self, rects: Vec<(i32, RectF)>) {
-        let mut st = self.st_mut();
-        st.tts = rects;
-        st.tts_word.clear();
-        drop(st);
-        self.queue_draw();
-    }
-
     /// Read-aloud highlight: the current sentence (light) and word (strong).
-    pub fn set_tts_word(&self, sentence: Vec<(i32, RectF)>, word: Vec<(i32, RectF)>) {
+    pub fn set_tts(&self, sentence: Vec<(i32, RectF)>, word: Vec<(i32, RectF)>) {
         let mut st = self.st_mut();
         if st.tts == sentence && st.tts_word == word {
             return;

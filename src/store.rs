@@ -39,6 +39,10 @@ pub struct Settings {
     pub rate: i32,
     pub follow: bool,
     pub sidebar: bool,
+    pub sidebar_width: i32,
+    /// Window size when not maximized.
+    pub window: (i32, i32),
+    pub maximized: bool,
     /// Read-aloud skips running headers, footers and page numbers.
     pub skip_margins: bool,
     /// `%s` is replaced by the URL-encoded selection.
@@ -66,6 +70,9 @@ impl Default for Settings {
             rate: 0,
             follow: true,
             sidebar: false,
+            sidebar_width: 260,
+            window: (1100, 850),
+            maximized: false,
             skip_margins: true,
             search_url: "https://www.google.com/search?q=%s".into(),
             highlight_color: HighlightColor::Yellow,
@@ -237,6 +244,7 @@ mod tests {
         assert_eq!(s.settings.contrast, 1.0);
         assert_eq!(s.settings.voice, "en-US-AriaNeural"); // default filled in
         assert!(s.settings.skip_margins);
+        assert_eq!(s.settings.window, (1100, 850));
         assert_eq!(s.settings.highlight_color, HighlightColor::Yellow);
         assert_eq!(s.docs["a"].page, 4);
         assert_eq!(s.docs["a"].rotation, 0);

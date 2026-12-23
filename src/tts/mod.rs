@@ -30,8 +30,8 @@ use gtk::glib;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 const PREFETCH: usize = 4;
 const MAX_PARALLEL: usize = 3;
@@ -42,12 +42,7 @@ const PARAGRAPH_GAP_MS: u32 = 330;
 const QUEUE_AHEAD: usize = 2;
 
 fn dbg(msg: impl FnOnce() -> String) {
-    static D: OnceLock<bool> = OnceLock::new();
-    if *D.get_or_init(|| std::env::var_os("PDFV_DEBUG").is_some()) {
-        static T0: OnceLock<Instant> = OnceLock::new();
-        let t = T0.get_or_init(Instant::now).elapsed().as_secs_f64();
-        eprintln!("[tts {t:7.3}] {}", msg());
-    }
+    crate::debug::log("tts", msg);
 }
 
 pub const VOICES: &[&str] = &[
@@ -85,8 +80,10 @@ struct Audio {
     cues: Vec<Cue>,
 }
 
-/// Worker result: decoded clip, raw subtitle text, and optional offline engine label.
-type SynthResult = (u64, usize, Result<(Arc<Pcm>, String, Option<&'static str>), String>);
+/// A decoded clip and its raw subtitle text (empty from offline engines).
+type Clip = Result<(Arc<Pcm>, String), String>;
+/// Worker result: generation, chunk index, clip.
+type SynthResult = (u64, usize, Clip);
 
 #[derive(Default)]
 struct St {
@@ -117,8 +114,7 @@ struct St {
     shown_chunk: Option<usize>,
     /// True when speaking only a user selection (stops automatically at end).
     selection_only: bool,
-    selection_rects: Vec<(i32, RectF)>,
-    /// True once Edge is unavailable or failed during this session and we fell back to offline TTS.
+    /// Reading with an offline engine (only when edge-tts is not installed).
     use_offline: bool,
     /// Edge failed after retries: hold off further requests until play is pressed.
     edge_down: bool,
@@ -208,8 +204,7 @@ impl Tts {
             if st.active { st.chunks.get(st.cur).map(|c| (c.page, c.map.first().copied().unwrap_or(0))) } else { None }
         };
         if let Some((page, ch)) = resume {
-            let offline = self.st.borrow().use_offline;
-            self.start_from(page, ch, offline);
+            self.start_from(page, ch);
         }
     }
 
@@ -281,104 +276,45 @@ impl Tts {
         Some(pt)
     }
 
-    /// Verify at least one TTS engine (Edge or offline) is available.
-    /// Returns `Ok(true)` if we should start directly in offline mode.
-    fn check_engine(&self) -> Result<bool, String> {
+    /// Whether to read with an offline engine: only when edge-tts is missing.
+    /// Reports an error and returns None when there is no engine at all.
+    fn pick_engine(&self) -> Option<bool> {
         if edge_tts_bin().is_some() {
-            Ok(false)
-        } else if available_offline().is_some() {
-            Ok(true)
-        } else {
-            Err("No TTS engine found — install edge-tts, piper, or espeak-ng".into())
+            return Some(false);
         }
+        if available_offline().is_some() {
+            return Some(true);
+        }
+        self.status(Status::Error("No TTS engine found — install edge-tts, piper, or espeak-ng".into()));
+        None
     }
 
     /// Start reading at a point on a page (PDF points, top-left origin).
     pub fn start_at(self: &Rc<Self>, page: i32, x: f64, y: f64) {
-        let offline_only = match self.check_engine() {
-            Ok(o) => o,
-            Err(e) => {
-                self.status(Status::Error(e));
-                return;
-            }
-        };
-        let Some(pt) = self.page_text(page) else { return };
-        let start = nearest_char(&pt, x, y);
-        self.start_from(page, start, offline_only);
+        if let Some(pt) = self.page_text(page) {
+            self.start_from(page, nearest_char(&pt, x, y));
+        }
     }
 
-    /// Start reading from a saved `(page, char_idx)` position.
-    pub fn start_from_char(self: &Rc<Self>, page: i32, char_idx: usize) {
-        let offline_only = match self.check_engine() {
-            Ok(o) => o,
-            Err(e) => {
-                self.status(Status::Error(e));
-                return;
-            }
-        };
+    /// Start reading from a `(page, char index)` position.
+    pub fn start_from(self: &Rc<Self>, page: i32, char_idx: usize) {
         let Some(pt) = self.page_text(page) else { return };
         let start = char_idx.min(pt.chars.len().saturating_sub(1));
-        self.start_from(page, start, offline_only);
+        let mask = self.margin_mask(page);
+        let chunks = chunk_page(&pt, page, start, true, mask.as_deref().map(|m| m.as_slice()));
+        self.begin(page, chunks, None);
     }
 
     /// Speak only the given selected text, then stop automatically.
     pub fn start_selection(self: &Rc<Self>, page: i32, rects: Vec<RectF>, text: &str) {
-        let offline_only = match self.check_engine() {
-            Ok(o) => o,
-            Err(e) => {
-                self.status(Status::Error(e));
-                return;
-            }
-        };
         let chunks = chunk_selection(page, text);
-        if chunks.is_empty() {
-            return;
+        if !chunks.is_empty() {
+            self.begin(page, chunks, Some(rects));
         }
-        self.stop();
-        if self.player.borrow().is_none() {
-            match Player::new() {
-                Ok(p) => *self.player.borrow_mut() = Some(p),
-                Err(e) => {
-                    self.status(Status::Error(e));
-                    return;
-                }
-            }
-        }
-        if let Some(p) = self.player.borrow().as_ref() {
-            p.resume_device();
-            p.set_paused(false);
-        }
-        let sel_rects: Vec<(i32, RectF)> = rects.into_iter().map(|r| (page, r)).collect();
-        {
-            let mut st = self.st.borrow_mut();
-            st.generation += 1;
-            st.active = true;
-            st.paused = false;
-            st.selection_only = true;
-            st.selection_rects = sel_rects.clone();
-            st.use_offline = offline_only;
-            st.engine_label = if offline_only { available_offline().map(|b| b.display_label()) } else { None };
-            st.chunks = chunks;
-            st.next_page = page + 1;
-            st.cur = 0;
-            st.feed = 0;
-            st.buffering = true;
-        }
-        self.view.borrow().set_tts(sel_rects);
-        self.status(Status::Buffering);
-        self.pump();
-        let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local(Duration::from_millis(30), move || match weak.upgrade() {
-            Some(t) => {
-                t.tick();
-                glib::ControlFlow::Continue
-            }
-            None => glib::ControlFlow::Break,
-        });
-        self.st.borrow_mut().poll = Some(id);
     }
 
-    fn start_from(self: &Rc<Self>, page: i32, start: usize, offline_only: bool) {
+    fn begin(self: &Rc<Self>, page: i32, chunks: Vec<Chunk>, selection: Option<Vec<RectF>>) {
+        let Some(offline) = self.pick_engine() else { return };
         self.stop();
         // One output stream for the whole session (reused across sessions).
         if self.player.borrow().is_none() {
@@ -394,20 +330,21 @@ impl Tts {
             p.resume_device();
             p.set_paused(false);
         }
-        let Some(pt) = self.page_text(page) else { return };
-        let mask = self.margin_mask(page);
         {
             let mut st = self.st.borrow_mut();
             st.generation += 1;
             st.active = true;
-            st.paused = false;
-            st.use_offline = offline_only;
-            st.engine_label = if offline_only { available_offline().map(|b| b.display_label()) } else { None };
-            st.chunks = chunk_page(&pt, page, start, true, mask.as_deref().map(|m| m.as_slice()));
+            st.selection_only = selection.is_some();
+            st.use_offline = offline;
+            st.engine_label = if offline { available_offline().map(|b| b.display_label()) } else { None };
+            st.chunks = chunks;
             st.next_page = page + 1;
             st.cur = 0;
             st.feed = 0;
             st.buffering = true;
+        }
+        if let Some(rects) = selection {
+            self.view.borrow().set_tts(rects.into_iter().map(|r| (page, r)).collect(), vec![]);
         }
         self.status(Status::Buffering);
         self.ensure_chunks();
@@ -459,7 +396,6 @@ impl Tts {
             st.last_cue = None;
             st.shown_chunk = None;
             st.selection_only = false;
-            st.selection_rects.clear();
             st.use_offline = false;
             st.edge_down = false;
             st.engine_label = None;
@@ -470,7 +406,7 @@ impl Tts {
         if let Some(p) = self.player.borrow().as_ref() {
             p.suspend();
         }
-        self.view.borrow().set_tts(vec![]);
+        self.view.borrow().set_tts(vec![], vec![]);
         self.status(Status::Idle);
     }
 
@@ -562,12 +498,12 @@ impl Tts {
                 let tx = self.tx.clone();
                 let voice = voice.clone();
                 std::thread::spawn(move || {
-                    let run_offline = || -> Result<(Arc<Pcm>, String, Option<&'static str>), String> {
+                    let run_offline = || -> Clip {
                         let backend = available_offline().ok_or("No offline TTS engine available")?;
                         let wav = offline_cache_path(backend.tag(), &backend.voice_id(), rate, &text);
                         synth_offline(&backend, rate, &text, &wav)?;
                         let pcm = audio::load_clip(&wav, out_rate)?;
-                        Ok((Arc::new(pcm), String::new(), Some(backend.display_label())))
+                        Ok((Arc::new(pcm), String::new()))
                     };
                     let r = if use_offline {
                         run_offline()
@@ -577,7 +513,7 @@ impl Tts {
                         synth(&voice, rate, &text, &mp3, &srt).and_then(|_| {
                             let pcm = audio::load_clip(&mp3, out_rate)?;
                             let subs = std::fs::read_to_string(&srt).unwrap_or_default();
-                            Ok((Arc::new(pcm), subs, None))
+                            Ok((Arc::new(pcm), subs))
                         })
                     };
                     let _ = tx.send_blocking((generation, i, r));
@@ -606,7 +542,7 @@ impl Tts {
         }
     }
 
-    fn on_synth(self: &Rc<Self>, generation: u64, idx: usize, res: Result<(Arc<Pcm>, String, Option<&'static str>), String>) {
+    fn on_synth(self: &Rc<Self>, generation: u64, idx: usize, res: Clip) {
         let out_rate = self.out_rate();
         let mut err = None;
         let mut net_err = None;
@@ -618,7 +554,7 @@ impl Tts {
             st.inflight.remove(&idx);
             dbg(|| format!("ready #{idx} ok={} {:?}", res.is_ok(), res.as_ref().err()));
             match res {
-                Ok((pcm, subs, _engine_label)) => {
+                Ok((pcm, subs)) => {
                     if let Some(ch) = st.chunks.get(idx) {
                         let cues = if !subs.is_empty() {
                             let raw = parse_srt(&subs);
@@ -685,8 +621,8 @@ impl Tts {
     /// Runs every 30 ms while reading: tracks what is audible, updates the
     /// highlight, keeps the stream fed and detects the end.
     fn tick(self: &Rc<Self>) {
-        let state = match self.player.borrow().as_ref() {
-            Some(p) => p.state(),
+        let playing = match self.player.borrow().as_ref() {
+            Some(p) => p.current(),
             None => return,
         };
         let mut status = None;
@@ -698,8 +634,8 @@ impl Tts {
             if !st.active {
                 return;
             }
-            match state.current {
-                Some((id, t, _in_gap)) => {
+            match playing {
+                Some((id, t)) => {
                     if id != st.cur || st.buffering {
                         st.cur = id;
                         st.buffering = false;
@@ -775,7 +711,7 @@ impl Tts {
             view.ensure_visible(page, r);
         }
         let tag = |v: Vec<RectF>| v.into_iter().map(|r| (page, r)).collect();
-        view.set_tts_word(tag(sentence), tag(word));
+        view.set_tts(tag(sentence), tag(word));
     }
 }
 

@@ -58,9 +58,7 @@ impl PdfView {
             st.scroll_history.take_recent(glib::monotonic_time())
         };
         if dx != 0.0 || dy != 0.0 {
-            if debug() {
-                eprintln!("[pdfv {:7.3}] pinch: undoing preceding scroll ({dx:.0},{dy:.0})", dbg_t());
-            }
+            log("pdfv", || format!("pinch: undoing preceding scroll ({dx:.0},{dy:.0})"));
             let (x, y) = self.scroll_pos();
             self.set_scroll(x - dx, y - dy);
         }
@@ -106,8 +104,8 @@ impl PdfView {
             (st.target, st.velocity, st.zoom_target, l)
         };
         let dt = if last == 0 { 1.0 / 60.0 } else { ((now - last) as f64 / 1e6).clamp(0.001, 0.05) };
-        if last != 0 && now - last > 25_000 && debug() {
-            eprintln!("[pdfv] slow frame: {:.1} ms", (now - last) as f64 / 1000.0);
+        if last != 0 && now - last > 25_000 {
+            log("pdfv", || format!("slow frame: {:.1} ms", (now - last) as f64 / 1000.0));
         }
         let mut active = false;
 
@@ -243,9 +241,7 @@ impl PdfView {
         {
             let mut st = self.st_mut();
             if st.pinch_dir != 0 && st.pinch_dir != dir && now - st.pinch_at < 90_000 {
-                if debug() {
-                    eprintln!("[pdfv {:7.3}] pinch: ignored jitter reversal", dbg_t());
-                }
+                log("pdfv", || "pinch: ignored jitter reversal".into());
                 return;
             }
             st.pinch_dir = dir;
@@ -259,13 +255,10 @@ impl PdfView {
             let st = self.st();
             st.pointer_in.then_some(st.pointer)
         };
-        if debug() {
+        log("pdfv", || {
             let (sx, sy) = self.scroll_pos();
-            eprintln!(
-                "[pdfv {:7.3}] pinch {} actual {:.3} target {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})",
-                dbg_t(), if zoom_in { "+" } else { "-" }, actual, cur, next, anchor
-            );
-        }
+            format!("pinch {} actual {:.3} target {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})", if zoom_in { "+" } else { "-" }, actual, cur, next, anchor)
+        });
         self.zoom_to(next, anchor, false);
     }
 
@@ -318,13 +311,10 @@ impl PdfView {
             let st = self.st();
             st.pointer_in.then_some(st.pointer)
         };
-        if debug() {
+        log("pdfv", || {
             let (sx, sy) = self.scroll_pos();
-            eprintln!(
-                "[pdfv {:7.3}] zoom_step {} {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})",
-                dbg_t(), if zoom_in { "+" } else { "-" }, cur, next, anchor
-            );
-        }
+            format!("zoom_step {} {:.3} -> {:.3} anchor {:?} pos ({sx:.0},{sy:.0})", if zoom_in { "+" } else { "-" }, cur, next, anchor)
+        });
         self.zoom_to(next, anchor, false);
     }
 
@@ -349,17 +339,15 @@ impl PdfView {
             let w = st.alloc.0 as f64;
             st.relayout(w);
         }
+        // Before the scroll position moves, so scrolling can't trigger sharp
+        // renders at every step of the zoom.
+        self.defer_sharp_renders();
         self.configure_adjustments();
         let before = self.scroll_pos();
         self.apply_anchor(a, ax, ay);
-        if debug() {
-            eprintln!(
-                "[pdfv {:7.3}] zoom {:.3} anchor page {} ({:.0},{:.0}) at ({:.0},{:.0}) scroll {:.0},{:.0} -> {:?}",
-                dbg_t(), z, a.0, a.1, a.2, ax, ay, sx, sy, (before, self.scroll_pos())
-            );
-        }
+        log("pdfv", || format!("zoom {:.3} anchor page {} ({:.0},{:.0}) at ({:.0},{:.0}) scroll {:.0},{:.0} -> {:?}", z, a.0, a.1, a.2, ax, ay, sx, sy, (before, self.scroll_pos())));
         self.queue_draw();
-        self.schedule_renders_debounced();
+        self.schedule_renders();
         self.emit_zoom();
     }
 }

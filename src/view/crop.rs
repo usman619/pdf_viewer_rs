@@ -3,6 +3,7 @@
 //! scans for non-white ink so text, figures, vectors and scans are all captured.
 
 use crate::pdf::RectF;
+use crate::render::Bitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -79,18 +80,11 @@ fn probe_page(page: &poppler::Page) -> Option<RectF> {
     let scale = (PROBE_W / pw).clamp(0.04, 0.5);
     let w = (pw * scale).ceil().max(1.0) as i32;
     let h = (ph * scale).ceil().max(1.0) as i32;
-    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
-    {
-        let cr = cairo::Context::new(&surf).ok()?;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.paint().ok()?;
+    let bmp = Bitmap::paint(w, h, |cr| {
         cr.scale(w as f64 / pw, h as f64 / ph);
-        page.render(&cr);
-    }
-    surf.flush();
-    let stride = surf.stride() as usize;
-    let data = surf.data().ok()?;
-    Some(content_bbox_from_argb(&data, w, h, stride, pw, ph))
+        page.render(cr);
+    })?;
+    Some(content_bbox_from_argb(&bmp.data, w, h, bmp.stride, pw, ph))
 }
 
 /// Spawn a cancellable background thread that computes crop boxes for every page,

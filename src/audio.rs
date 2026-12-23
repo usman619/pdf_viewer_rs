@@ -202,12 +202,6 @@ struct Shared {
     paused: bool,
 }
 
-/// What the output is doing right now.
-pub struct PlayState {
-    /// (chunk index, seconds from the start of that clip's file, in the gap?)
-    pub current: Option<(usize, f64, bool)>,
-}
-
 pub struct Player {
     shared: Arc<Mutex<Shared>>,
     stream: cpal::Stream,
@@ -258,13 +252,10 @@ impl Player {
         let _ = self.stream.play();
     }
 
-    pub fn state(&self) -> PlayState {
+    /// The clip being heard: (chunk index, seconds from the start of its file).
+    pub fn current(&self) -> Option<(usize, f64)> {
         let sh = self.shared.lock().unwrap();
-        let current = sh.queue.front().map(|s| {
-            let in_gap = s.pos >= s.end;
-            (s.id, s.pos.min(s.end) as f64 / self.rate as f64, in_gap)
-        });
-        PlayState { current }
+        sh.queue.front().map(|s| (s.id, s.pos as f64 / self.rate as f64))
     }
 }
 

@@ -2,7 +2,6 @@
 //! (continuous, two-page spread, single-page), rotation, auto-crop, zoom fit, hit mapping.
 
 use super::*;
-use crate::store::LayoutMode;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LayoutRow {
@@ -100,6 +99,31 @@ impl State {
             i += 2;
         }
         groups
+    }
+
+    /// Bitmap size of page `i` at `scale` device pixels per point.
+    pub(super) fn page_pixels(&self, i: i32, scale: f64) -> f64 {
+        let (w, h) = self.sizes[i as usize];
+        (w * h * scale * scale).min(MAX_PIXELS)
+    }
+
+    /// Lay out again for the current viewport, re-fitting the width if enabled.
+    pub(super) fn refit(&mut self) {
+        let w = self.alloc.0 as f64;
+        if self.fit_width && w > 0.0 && !self.sizes.is_empty() {
+            self.zoom = self.fit_zoom(w);
+        }
+        self.relayout(w);
+    }
+
+    /// Single-page mode: show page `p`. Returns whether the shown page changed.
+    pub(super) fn show_single_page(&mut self, p: i32) -> bool {
+        if self.layout_mode != LayoutMode::SinglePage || self.single_page == p {
+            return false;
+        }
+        self.single_page = p;
+        self.refit();
+        true
     }
 
     pub(super) fn relayout(&mut self, viewport_w: f64) {

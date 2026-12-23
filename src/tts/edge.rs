@@ -1,12 +1,13 @@
 //! Edge TTS backend: the `edge-tts` CLI, the CRC32-keyed audio cache, and
-//! subtitle (SRT) parsing used to time the on-page sentence highlight.
+//! subtitle (SRT) parsing used to time the on-page highlight.
 
+use super::offline::{find_in_path, wait_with_timeout};
 use super::text::Chunk;
 use gtk::glib;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A spoken span of a chunk: seconds into the clip → chunk char range.
 pub struct Cue {
@@ -21,13 +22,8 @@ pub fn edge_tts_bin() -> Option<&'static PathBuf> {
         if let Some(p) = std::env::var_os("PDFV_EDGE_TTS") {
             return Some(PathBuf::from(p));
         }
-        if let Some(path) = std::env::var_os("PATH") {
-            for d in std::env::split_paths(&path) {
-                let p = d.join("edge-tts");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
+        if let Some(p) = find_in_path("edge-tts") {
+            return Some(p);
         }
         let home = glib::home_dir();
         ["anaconda3/bin", "miniconda3/bin", "miniforge3/bin", ".local/bin", ".venv/bin"]
@@ -164,18 +160,7 @@ fn synth_edge(voice: &str, rate: i32, text: &str, mp3: &Path, srt: &Path) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Cannot run edge-tts: {e}"))?;
-    let t0 = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break s;
-        }
-        if t0.elapsed() > ATTEMPT_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Edge TTS timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    };
+    let status = wait_with_timeout(&mut child, ATTEMPT_TIMEOUT, "Edge TTS")?;
     let ok = status.success() && tmp_mp3.metadata().map(|m| m.len() > 0).unwrap_or(false);
     if !ok {
         let mut err = String::new();

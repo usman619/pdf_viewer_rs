@@ -1,5 +1,6 @@
 mod audio;
 mod cache;
+mod debug;
 mod highlights;
 mod loader;
 mod pdf;
@@ -15,6 +16,13 @@ use gtk::{gio, glib};
 const APP_ID: &str = "io.github.pdfv.Viewer";
 
 fn main() -> glib::ExitCode {
+    // Give page bitmaps back to the system as soon as they are dropped. By
+    // default glibc keeps freed blocks of up to 32 MB for reuse, which more
+    // than doubled memory use after zooming.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
     if std::env::var_os("PDFV_NON_UNIQUE").is_some() {
         flags |= gio::ApplicationFlags::NON_UNIQUE;
