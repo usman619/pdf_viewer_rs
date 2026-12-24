@@ -168,20 +168,22 @@ impl Window {
     pub(super) fn refresh_highlights(self: &Rc<Self>) {
         self.hl_list.remove_all();
         let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
-        let store_hls = store::doc(&key).highlights;
-        let entries = {
-            let mut st = self.st.borrow_mut();
-            let Some(tab) = st.active_mut() else { return };
-            let merged = crate::highlights::merge_highlights(&store_hls, &tab.pdf_highlights);
-            tab.hl_entries = merged.clone();
-            merged
-        };
-        self.active_view().set_highlights(entries.iter().map(|e| e.to_view()).collect());
+        self.refresh_page_highlights(&key);
+        let entries = self.st.borrow().active().map(|t| t.hl_entries.clone()).unwrap_or_default();
         if entries.is_empty() {
             self.hl_list.append(&Self::placeholder("Select text and press Ctrl+H"));
         }
         for entry in &entries {
             self.hl_list.append(&self.highlight_row(entry));
+        }
+    }
+
+    /// Update the highlights on the pages of every copy of a document.
+    pub(super) fn refresh_page_highlights(&self, key: &str) {
+        let store_hls = store::doc(key).highlights;
+        for tab in self.st.borrow_mut().tabs.iter_mut().filter(|t| t.key.as_deref() == Some(key)) {
+            tab.hl_entries = crate::highlights::merge_highlights(&store_hls, &tab.pdf_highlights);
+            tab.view.set_highlights(tab.hl_entries.iter().map(|e| e.to_view()).collect());
         }
     }
 

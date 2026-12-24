@@ -18,15 +18,19 @@ use std::time::Duration;
 mod comfort;
 mod highlights;
 mod open;
+mod panes;
 mod recent;
 mod results;
 mod search;
 mod sidebar;
+mod split;
+mod splitview;
 mod tabs;
 mod theme;
 mod thumbs;
 
 use sidebar::reveal_row;
+use tabs::Tab;
 
 #[derive(Default)]
 struct Search {
@@ -42,14 +46,26 @@ struct Search {
     cur: Option<usize>,
     done: bool,
     error: Option<String>,
+    /// Restarted by focusing the tab: don't scroll to the first match.
+    quiet: bool,
 }
 
 #[derive(Default)]
 struct WinSt {
-    tabs: Vec<tabs::Tab>,
+    /// In tab bar order; members of a split are adjacent.
+    tabs: Vec<Tab>,
+    /// Also the focused pane of a split view.
     active_tab: u64,
     next_tab_id: u64,
+    splits: split::Splits,
+    /// Tab being dragged.
+    dragging: Option<u64>,
+    /// Counts tab switches, to know which copy of a document was used last.
+    used: u64,
+    /// Document (key) the sidebar lists were built for.
+    sidebar_doc: Option<String>,
     suppress_search: bool,
+    /// Tab read-aloud is bound to (reading or not).
     tts_tab: Option<u64>,
     recent_uris: Vec<String>,
     toast_timer: Option<glib::SourceId>,
@@ -59,25 +75,26 @@ struct WinSt {
 }
 
 impl WinSt {
-    fn active(&self) -> Option<&tabs::Tab> {
+    fn active(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active_tab)
     }
 
-    fn active_mut(&mut self) -> Option<&mut tabs::Tab> {
+    fn active_mut(&mut self) -> Option<&mut Tab> {
         let id = self.active_tab;
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    fn tab(&self, id: u64) -> Option<&tabs::Tab> {
+    fn tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == id)
     }
 
-    fn tab_mut(&mut self, id: u64) -> Option<&mut tabs::Tab> {
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Tab showing this document; of several copies the one used last.
     fn find_by_key(&self, key: &str) -> Option<u64> {
-        self.tabs.iter().find(|t| t.key.as_deref() == Some(key)).map(|t| t.id)
+        self.tabs.iter().filter(|t| t.key.as_deref() == Some(key)).max_by_key(|t| t.used).map(|t| t.id)
     }
 }
 
@@ -85,7 +102,9 @@ pub struct Window {
     pub win: gtk::ApplicationWindow,
     tab_bar: gtk::Box,
     tab_strip: gtk::Box,
-    tab_stack: gtk::Stack,
+    panes: splitview::SplitView,
+    split_menu: gio::Menu,
+    tab_menu: gtk::PopoverMenu,
     title: gtk::Label,
     page_entry: gtk::Entry,
     page_total: gtk::Label,
@@ -141,10 +160,30 @@ pdfview.sepia { background-color: #d8ccb8; }
 .empty-title { font-size: 20px; font-weight: bold; }
 .tts-bar { padding: 6px 10px; border-top: 1px solid alpha(currentColor, 0.15); }
 .page-entry { min-width: 0; }
+headerbar box.start, headerbar box.end { border-spacing: 3px; }
+/* Two panes; the icon theme's "dual view" looks like an open book. */
+.split-icon box { min-width: 5px; min-height: 10px; border: 1.5px solid currentColor; }
+.split-icon box:first-child { border-radius: 2px 0 0 2px; border-right-width: 0; }
+.split-icon box:last-child { border-radius: 0 2px 2px 0; background-color: alpha(currentColor, 0.35); }
+.split-divider { background-color: @theme_bg_color; border-left: 1px solid alpha(currentColor, 0.18); border-right: 1px solid alpha(currentColor, 0.18); }
+.split-divider:hover, .split-divider:active { background-color: @theme_selected_bg_color; }
+.split-drop { background-color: alpha(@theme_selected_bg_color, 0.30); border: 2px solid @theme_selected_bg_color; border-radius: 6px; }
+.pane-bar { padding: 1px 4px 1px 10px; border-top: 2px solid transparent; border-bottom: 1px solid alpha(currentColor, 0.15); }
+.pane-bar button { min-width: 22px; min-height: 22px; padding: 0; }
+.pane-bar.active-pane { background-color: alpha(@theme_selected_bg_color, 0.16); border-top-color: @theme_selected_bg_color; }
+.pane-bar.active-pane .pane-title { font-weight: 600; }
+.pane-bar:not(.active-pane) .pane-title { opacity: 0.7; }
 .tab-bar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
-.tab-item { min-width: 140px; padding: 3px 6px 3px 10px; border-radius: 6px; border: 1px solid transparent; }
+.tab-item { min-width: 140px; margin-right: 4px; padding: 3px 6px 3px 10px; border-radius: 6px; border: 1px solid transparent; }
 .tab-item:hover { background-color: alpha(currentColor, 0.06); }
 .tab-item.active-tab { background-color: alpha(currentColor, 0.12); border-color: alpha(currentColor, 0.15); font-weight: 600; }
+.tab-item.split { margin-right: 0; border-color: alpha(currentColor, 0.22); border-radius: 0; border-left-width: 0; }
+.tab-item.split-first { border-left-width: 1px; border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+.tab-item.split-last { margin-right: 4px; border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+.tab-item.split-shown { background-color: alpha(@theme_selected_bg_color, 0.10); border-color: alpha(@theme_selected_bg_color, 0.55); }
+.tab-item.split-shown.active-tab { background-color: alpha(@theme_selected_bg_color, 0.30); }
+.tab-item.drop-before { box-shadow: inset 3px 0 @theme_selected_bg_color; }
+.tab-item.drop-after { box-shadow: inset -3px 0 @theme_selected_bg_color; }
 .tab-close { min-width: 18px; min-height: 18px; padding: 0; }
 .comfort-popover .linked togglebutton { padding: 4px 8px; min-width: 0; }
 popover.menu > contents { min-width: 345px; }
@@ -163,6 +202,13 @@ fn icon_btn(icon: &str, tip: &str) -> gtk::Button {
     gtk::Button::builder().icon_name(icon).tooltip_text(tip).build()
 }
 
+fn split_icon() -> gtk::Box {
+    let icon = gtk::Box::builder().css_classes(["split-icon"]).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    icon.append(&gtk::Box::default());
+    icon.append(&gtk::Box::default());
+    icon
+}
+
 /// Let Escape dismiss a dialog window.
 fn close_on_escape(dlg: &gtk::Window) {
     let keys = gtk::EventControllerKey::new();
@@ -179,6 +225,12 @@ fn close_on_escape(dlg: &gtk::Window) {
 
 fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     gtk::ScrolledWindow::builder().child(child).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build()
+}
+
+/// Let a bar be narrower than its contents (scrolled sideways then), so that
+/// it doesn't dictate the width of the document area, even while hidden.
+fn narrowable(bar: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder().child(bar).hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::Never).build()
 }
 
 impl Window {
@@ -231,6 +283,9 @@ impl Window {
         let menu = gio::Menu::new();
         let m0 = gio::Menu::new();
         m0.append(Some("New Tab"), Some("win.new-tab"));
+        m0.append(Some("Duplicate Tab"), Some("win.duplicate-tab"));
+        let split_menu = gio::Menu::new();
+        m0.append_submenu(Some("Split View"), &split_menu);
         let recent_menu = gio::Menu::new();
         m0.append_submenu(Some("Recent Documents"), &recent_menu);
         menu.append_section(None, &m0);
@@ -268,6 +323,8 @@ impl Window {
         menu.append_section(None, &m3);
         let menu_btn = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
         header.pack_end(&menu_btn);
+        let split_btn = gtk::MenuButton::builder().child(&split_icon()).menu_model(&split_menu).tooltip_text("Split view (Ctrl+\\ shows this document side by side)").build();
+        header.pack_end(&split_btn);
 
         let comfort_pop = comfort::ComfortPopover::new(settings.brightness, settings.contrast);
         let comfort_btn = gtk::MenuButton::builder()
@@ -298,8 +355,8 @@ impl Window {
         header.pack_end(&zoom_box);
         win.set_titlebar(Some(&header));
 
-        // ---------------- tab bar (auto-hidden when only 1 tab is open)
-        let tab_strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).hexpand(true).build();
+        // ---------------- tab bar (hidden until a document is open)
+        let tab_strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).hexpand(true).build();
         let tab_scroll = gtk::ScrolledWindow::builder()
             .child(&tab_strip)
             .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -380,10 +437,10 @@ impl Window {
         sidebar.set_visible(settings.sidebar);
         sidebar_btn.set_active(settings.sidebar);
 
-        // ---------------- canvas stack + overlays
-        let tab_stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
+        // ---------------- document panes + message overlay
+        let panes = splitview::SplitView::default();
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&tab_stack));
+        overlay.set_child(Some(&panes));
 
         let empty = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
         let icon = gtk::Image::from_icon_name("x-office-document-symbolic");
@@ -397,7 +454,7 @@ impl Window {
         empty.append(&open2);
         let (recent_box, recent_list) = recent::build_recent_widget();
         empty.append(&recent_box);
-        overlay.add_overlay(&empty);
+        // This and the progress card are placed over the active pane by `sync_overlays`.
 
         let loading = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).halign(gtk::Align::Center).valign(gtk::Align::Center).css_classes(["osd", "loading-card"]).visible(false).width_request(320).build();
         let spinner = gtk::Spinner::builder().spinning(true).width_request(24).height_request(24).build();
@@ -409,7 +466,6 @@ impl Window {
         loading.append(&loading_label);
         loading.append(&loading_bar);
         loading.append(&cancel_btn);
-        overlay.add_overlay(&loading);
 
         let toast_label = gtk::Label::builder().wrap(true).max_width_chars(60).build();
         let toast_box = gtk::Box::builder().css_classes(["osd", "toast"]).build();
@@ -468,14 +524,18 @@ impl Window {
 
         // ---------------- layout
         let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        right.append(&search_bar);
+        right.append(&narrowable(&search_bar));
         right.append(&overlay);
-        right.append(&tts_bar);
+        right.append(&narrowable(&tts_bar));
         let paned = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&sidebar).end_child(&right).resize_start_child(false).shrink_start_child(false).position(settings.sidebar_width.max(240)).vexpand(true).build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&tab_bar);
         root.append(&paned);
         win.set_child(Some(&root));
+        let tab_menu = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+        tab_menu.set_has_arrow(false);
+        tab_menu.set_halign(gtk::Align::Start);
+        tab_menu.set_parent(&root);
 
         let ctx_model = gio::Menu::new();
         let c1 = gio::Menu::new();
@@ -495,6 +555,10 @@ impl Window {
         c3.append(Some("Read Selection"), Some("win.tts-selection"));
         c3.append(Some("Bookmark This Spot"), Some("win.bookmark-here"));
         ctx_model.append_section(None, &c3);
+        let c4 = gio::Menu::new();
+        c4.append(Some("Duplicate Tab"), Some("win.duplicate-tab"));
+        c4.append(Some("This Document Side by Side"), Some("win.split-same"));
+        ctx_model.append_section(None, &c4);
         let ctx_menu = gtk::PopoverMenu::from_model(Some(&ctx_model));
         ctx_menu.set_has_arrow(false);
         ctx_menu.set_halign(gtk::Align::Start);
@@ -507,7 +571,9 @@ impl Window {
             win,
             tab_bar,
             tab_strip,
-            tab_stack,
+            panes,
+            split_menu,
+            tab_menu,
             title,
             page_entry,
             page_total,
@@ -549,6 +615,15 @@ impl Window {
         *controller.borrow_mut() = Rc::downgrade(&this);
         this.setup_actions(app);
         this.connect_signals(&voice_dd, &rate_spin, &comfort_pop);
+        // The menu lists the open tabs, so fill it whenever it is opened.
+        for b in [&split_btn, &menu_btn] {
+            let w = this.weak();
+            b.connect_active_notify(move |b| {
+                if let Some(t) = w.upgrade().filter(|_| b.is_active()) {
+                    t.refresh_split_menu();
+                }
+            });
+        }
         this.new_tab();
         this.refresh_recent();
         this.apply_theme();
@@ -627,11 +702,12 @@ impl Window {
         let has = self.has_doc();
         for a in [
             "zoom-in", "zoom-out", "zoom-fit", "zoom-reset", "bookmark-add", "find",
-            "prev-page", "next-page", "goto-page", "tts-toggle", "save-highlights",
+            "prev-page", "next-page", "goto-page", "save-highlights",
             "rotate-cw", "rotate-ccw", "crop-margins",
         ] {
             self.set_enabled(a, has);
         }
+        self.set_enabled("tts-toggle", has || self.tts.is_active()); // may be reading in another pane
         let view = self.active_view();
         self.set_enabled("nav-back", has && view.can_go_back());
         self.set_enabled("nav-forward", has && view.can_go_forward());
@@ -695,7 +771,7 @@ impl Window {
             let w = self.weak();
             a.connect_activate(move |_, param| {
                 if let (Some(t), Some(uri)) = (w.upgrade(), param.and_then(|v| v.get::<String>())) {
-                    t.open(gio::File::for_uri(&uri));
+                    t.open_again(gio::File::for_uri(&uri));
                 }
             });
             self.win.add_action(&a);
@@ -708,7 +784,7 @@ impl Window {
         self.action("new-tab", |t| {
             t.new_tab();
         });
-        self.action("close-tab", |t| t.close_tab(t.active_tab_id()));
+        self.setup_pane_actions();
         self.action("next-tab", |t| t.switch_tab_rel(1));
         self.action("prev-tab", |t| t.switch_tab_rel(-1));
         for i in 0..9usize {
@@ -892,17 +968,13 @@ impl Window {
         self.action("tts-toggle", |t| t.tts_toggle());
         self.action("tts-resume", |t| t.tts_resume());
         self.action("tts-selection", |t| t.tts_selection());
-        self.action("tts-stop", |t| {
-            t.tts.stop();
-            t.st.borrow_mut().tts_tab = None;
-        });
+        self.action("tts-stop", |t| t.tts.stop());
         self.action("tts-next", |t| t.tts.skip(1));
         self.action("tts-prev", |t| t.tts.skip(-1));
         self.action("tts-here", |t| {
             let ctx = t.st.borrow().active().and_then(|tab| tab.ctx);
             if let Some((p, x, y)) = ctx {
-                t.tts_btn.set_active(true);
-                t.st.borrow_mut().tts_tab = Some(t.active_tab_id());
+                t.bind_tts();
                 t.tts.start_at(p, x, y);
             }
         });
@@ -934,6 +1006,10 @@ impl Window {
             ("win.open", &["<Ctrl>o"]),
             ("win.new-tab", &["<Ctrl>t"]),
             ("win.close-tab", &["<Ctrl>w"]),
+            ("win.duplicate-tab", &["<Ctrl><Shift>k"]),
+            ("win.split-same", &["<Ctrl>backslash"]),
+            ("win.pane-next", &["F6"]),
+            ("win.pane-prev", &["<Shift>F6"]),
             ("win.next-tab", &["<Ctrl>Page_Down"]),
             ("win.prev-tab", &["<Ctrl>Page_Up"]),
             ("win.tab-1", &["<Ctrl>1"]),
@@ -1091,7 +1167,11 @@ impl Window {
         self.search_bar.connect_search_mode_enabled_notify(move |b| {
             let Some(t) = w.upgrade() else { return };
             if !b.is_search_mode() {
-                t.clear_search();
+                // The bar serves every pane on screen.
+                let ids: Vec<u64> = t.st.borrow().tabs.iter().map(|tab| tab.id).collect();
+                for id in ids {
+                    t.clear_search_for(id);
+                }
                 t.active_view().grab_focus();
             } else if !t.search_entry.text().is_empty() {
                 t.start_search();
@@ -1104,7 +1184,7 @@ impl Window {
             let Some(t) = w.upgrade() else { return };
             let uri = t.st.borrow().recent_uris.get(row.index() as usize).cloned();
             if let Some(uri) = uri {
-                t.open(gio::File::for_uri(&uri));
+                t.open_again(gio::File::for_uri(&uri));
             }
         });
 
@@ -1145,10 +1225,7 @@ impl Window {
         self.tts.connect_status(move |s| {
             let Some(t) = w.upgrade() else { return };
             let (icon, text) = match &s {
-                Status::Idle => {
-                    t.st.borrow_mut().tts_tab = None;
-                    ("media-playback-start-symbolic", String::new())
-                }
+                Status::Idle => ("media-playback-start-symbolic", String::new()),
                 Status::Buffering => ("media-playback-pause-symbolic", "Buffering…".into()),
                 Status::Playing(p, Some(eng)) => ("media-playback-pause-symbolic", format!("Reading page {} ({eng})", p + 1)),
                 Status::Playing(p, None) => ("media-playback-pause-symbolic", format!("Reading page {}", p + 1)),
@@ -1160,6 +1237,7 @@ impl Window {
             };
             t.tts_play.set_icon_name(icon);
             t.tts_status.set_text(&text);
+            t.set_enabled("tts-toggle", t.has_doc() || t.tts.is_active());
             t.update_tts_resume_button();
         });
         let w = self.weak();
@@ -1189,12 +1267,12 @@ impl Window {
             store::update_settings(|s| s.rate = r);
         });
 
-        // Drag & drop a file onto the window (opens in a new tab unless already open).
+        // Drag & drop a file onto the window (opens in a new tab).
         let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
         let w = self.weak();
         drop.connect_drop(move |_, v, _, _| {
             let (Some(t), Ok(f)) = (w.upgrade(), v.get::<gio::File>()) else { return false };
-            t.open(f);
+            t.open_again(f);
             true
         });
         self.win.add_controller(drop);
@@ -1243,6 +1321,7 @@ impl Window {
                 if t.ctx_menu.parent().is_some() {
                     t.ctx_menu.unparent();
                 }
+                t.tab_menu.unparent();
                 t.shutdown_all_tabs();
                 let (w, h) = t.win.default_size();
                 let (maximized, sidebar_width) = (t.win.is_maximized(), t.paned.position());
@@ -1276,14 +1355,34 @@ impl Window {
         self.set_enabled("tts-resume", saved.is_some());
     }
 
+    /// Point read-aloud at the active tab, ending any reading elsewhere.
+    fn bind_tts(&self) {
+        self.tts_btn.set_active(true);
+        let id = self.active_tab_id();
+        if self.st.borrow().tts_tab != Some(id) {
+            let view = self.active_view();
+            self.tts.set_view(&view);
+            self.tts.set_document(view.document());
+            self.st.borrow_mut().tts_tab = Some(id);
+        }
+    }
+
+    /// Forget the read-aloud document of a tab that closes or changes.
+    fn unbind_tts(&self, id: u64) {
+        if self.st.borrow().tts_tab == Some(id) {
+            self.tts.set_view(&PdfView::default());
+            self.tts.set_document(None);
+            self.st.borrow_mut().tts_tab = None;
+        }
+    }
+
     fn tts_resume(self: &Rc<Self>) {
         let Some(key) = self.st.borrow().active().and_then(|t| t.key.clone()) else { return };
         let Some((page, ch)) = store::doc(&key).tts_pos else { return };
-        self.tts_btn.set_active(true);
         if let Some(tab) = self.st.borrow_mut().active_mut() {
             tab.tts_prompted = true;
         }
-        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+        self.bind_tts();
         self.tts.start_from(page, ch);
     }
 
@@ -1292,24 +1391,24 @@ impl Window {
         if text.trim().is_empty() {
             return;
         }
-        self.tts_btn.set_active(true);
-        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+        self.bind_tts();
         self.tts.start_selection(page, rects, &text);
     }
 
     fn tts_toggle(self: &Rc<Self>) {
+        if self.tts.is_active() {
+            self.tts_btn.set_active(true);
+            self.tts.toggle_pause();
+            return;
+        }
         if !self.has_doc() {
             return;
         }
         self.tts_btn.set_active(true);
-        if self.tts.is_active() {
-            self.tts.toggle_pause();
-            return;
-        }
         let view = self.active_view();
         if let Some((p, rects, _)) = view.selection() {
             let r = rects.first().copied().unwrap_or_default();
-            self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+            self.bind_tts();
             self.tts.start_at(p, r.x1, r.y1 + 1.0);
             return;
         }
@@ -1334,7 +1433,7 @@ impl Window {
             return;
         }
         let (p, x, y) = view.top_point();
-        self.st.borrow_mut().tts_tab = Some(self.active_tab_id());
+        self.bind_tts();
         self.tts.start_at(p, x, y);
     }
 
@@ -1344,6 +1443,9 @@ impl Window {
         let rows = [
             ("Ctrl+O", "Open document"),
             ("Ctrl+T / Ctrl+W", "New tab / close tab"),
+            ("Ctrl+Shift+K", "Duplicate tab (same document again)"),
+            ("Ctrl+\\", "Same document side by side (up to 3 panes)"),
+            ("F6 / Shift+F6", "Next / previous pane"),
             ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
             ("Ctrl+1..9", "Switch to tab 1–9"),
             ("Ctrl+F or /", "Find"),

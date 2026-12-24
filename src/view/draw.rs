@@ -118,7 +118,7 @@ impl PdfView {
             fill(*p, r, &word);
         }
         if let Some(sel) = &st.selection {
-            let c = gdk::RGBA::new(0.2, 0.45, 0.95, 0.35);
+            let c = if st.unfocused { gdk::RGBA::new(0.5, 0.5, 0.5, 0.30) } else { gdk::RGBA::new(0.2, 0.45, 0.95, 0.35) };
             for r in &sel.rects {
                 fill(sel.page, r, &c);
             }

@@ -12,10 +12,6 @@ const BATCH_EVERY: Duration = Duration::from_millis(60);
 impl Window {
     // ------------------------------------------------------------ search
 
-    pub(super) fn clear_search(&self) {
-        self.clear_search_for(self.active_tab_id());
-    }
-
     pub(super) fn clear_search_for(&self, tab_id: u64) {
         let (view, is_active) = {
             let mut st = self.st.borrow_mut();
@@ -31,6 +27,7 @@ impl Window {
             s.cur = None;
             s.done = false;
             s.error = None;
+            s.quiet = false;
             (tab.view.clone(), is_active)
         };
         view.set_hits(Hits::default(), None);
@@ -40,7 +37,7 @@ impl Window {
     }
 
     pub(super) fn start_search(self: &Rc<Self>) {
-        if self.st.borrow().suppress_search {
+        if self.st.borrow().suppress_search || !self.search_bar.is_search_mode() {
             return;
         }
         let tab_id = self.active_tab_id();
@@ -177,7 +174,7 @@ impl Window {
     fn add_hits(self: &Rc<Self>, tab_id: u64, found: Vec<Found>) {
         let _t = Timer::new("add search hits");
         let Some(page) = found.first().map(|f| f.0) else { return };
-        let (first_batch, model, pos, rows) = {
+        let (reveal, model, pos, rows) = {
             let mut st = self.st.borrow_mut();
             let Some(tab) = st.tab_mut(tab_id) else { return };
             let s = &mut tab.search;
@@ -191,12 +188,12 @@ impl Window {
                 None => Some(pos),
                 c => c,
             };
-            (hits.len() == n, s.rows.clone(), pos, rows)
+            (hits.len() == n && !s.quiet, s.rows.clone(), pos, rows)
         };
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
         model.splice(pos as u32, 0, &rows);
         self.push_hits_for(tab_id);
-        if first_batch && self.active_tab_id() == tab_id {
+        if reveal && self.active_tab_id() == tab_id {
             self.focus_hit();
         }
     }

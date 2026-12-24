@@ -9,8 +9,18 @@ GTK4 + Poppler, written in Rust. Single ~2 MB binary.
   While you zoom, existing textures are scaled, then re-rendered sharp once you stop.
 - **Tabs & recent files**: open several PDFs in one window (`Ctrl+T` new tab, `Ctrl+O` open in new tab,
   `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+1..9` jump, middle-click closes).
-  Background tabs release their render caches and worker threads to keep memory low. Recent documents
+  **Duplicate Tab** (`Ctrl+Shift+K`), or opening the same file again, shows one PDF in several tabs: each copy
+  has its own page, zoom, selection and search, while bookmarks and highlights are shared.
+  Tabs can be reordered by dragging. Background tabs release their render caches and worker threads to keep memory low. Recent documents
   (up to 20, with Clear) appear on the empty-window screen and in the menu.
+- **Split view**: read two or three tabs side by side. `Ctrl+\` puts the same document next to itself; the split
+  button in the header adds another open tab or a file; or drag a tab onto the left or right half of the page
+  (the tab on screen then shares the window with the tab used before it, or with a copy of itself).
+  - Drag the dividers to resize (double-click for equal widths); drag a pane header to rearrange.
+  - Split tabs are joined in the tab bar. Click a pane or press `F6` / `Shift+F6` to focus it: the toolbar,
+    sidebar, find bar and shortcuts act on the focused pane, the wheel on the one under the pointer.
+    A selection in an unfocused pane turns grey.
+  - Read-aloud keeps going while you work in another pane.
 - **Page layouts & navigation**:
   - Continuous single column, **two-page book spread** (with optional "cover page alone"), and **single-page**
     mode — selectable from the View & Comfort popover or main menu and remembered;
@@ -101,7 +111,8 @@ PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnosti
 
 Source layout (`src/`):
 - `main.rs` – application entry.
-- `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `recent.rs`
+- `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `split.rs` (which tabs share the
+  window, tested), `splitview.rs` (pane container), `panes.rs` (split commands, tab dragging and menus), `recent.rs`
   (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
   highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `thumbs.rs` (lazy page
   thumbnail strip), `comfort.rs` (layout & reading comfort popover), `theme.rs` (XDG portal auto theme),

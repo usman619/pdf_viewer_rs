@@ -5,9 +5,18 @@ use super::*;
 
 pub(super) struct Tab {
     pub id: u64,
-    pub stack_name: String,
-    pub sw: gtk::ScrolledWindow,
+    /// Header, document and messages; a child of the split container.
+    pub pane: gtk::Box,
+    /// Shown in split view: name, page and buttons.
+    pub pane_bar: gtk::Box,
+    pub pane_title: gtk::Label,
+    pub pane_page: gtk::Label,
+    pub overlay: gtk::Overlay,
+    /// Stands in for the start screen and progress card in unfocused panes.
+    pub note: gtk::Label,
     pub view: PdfView,
+    /// Value of `WinSt::used` when this tab was last active.
+    pub used: u64,
     pub key: Option<String>,
     pub name: String,
     pub doc_title: Option<String>,
@@ -27,6 +36,8 @@ pub(super) struct Tab {
     pub tts_prompted: bool,
     pub tab_widget: gtk::Box,
     pub tab_label: gtk::Label,
+    /// Current page, shown while the document is open more than once.
+    pub page_tag: gtk::Label,
 }
 
 impl Tab {
@@ -69,21 +80,18 @@ impl Window {
         self.st.borrow().active().is_some_and(Tab::has_doc)
     }
 
-    pub(super) fn update_tab_bar_visibility(&self) {
-        let show = self.st.borrow().tabs.len() > 1;
-        self.tab_bar.set_visible(show);
-    }
-
     pub(super) fn set_tab_title(&self, tab_id: u64, name: &str, tooltip: Option<&str>) {
-        let (label, widget, is_active) = {
+        let (label, widget, pane_title, is_active) = {
             let mut st = self.st.borrow_mut();
             let is_active = st.active_tab == tab_id;
             let Some(tab) = st.tab_mut(tab_id) else { return };
             tab.name = name.to_string();
             tab.doc_title = tooltip.map(str::to_string);
-            (tab.tab_label.clone(), tab.tab_widget.clone(), is_active)
+            (tab.tab_label.clone(), tab.tab_widget.clone(), tab.pane_title.clone(), is_active)
         };
         label.set_text(name);
+        pane_title.set_text(name);
+        pane_title.set_tooltip_text(tooltip.or(Some(name)));
         widget.set_tooltip_text(tooltip.or(Some(name)));
         if is_active {
             self.title.set_text(name);
@@ -94,20 +102,33 @@ impl Window {
 
     /// Create a new empty tab and make it active.
     pub(super) fn new_tab(self: &Rc<Self>) -> u64 {
+        let id = self.add_tab(None);
+        self.switch_tab(id);
+        id
+    }
+
+    /// Create an empty tab at the end, or right after another one, without
+    /// switching to it.
+    pub(super) fn add_tab(self: &Rc<Self>, after: Option<u64>) -> u64 {
         let id = {
             let mut st = self.st.borrow_mut();
             st.next_tab_id += 1;
             st.next_tab_id
         };
         let s = store::settings();
-        let stack_name = format!("tab-{id}");
         let view = PdfView::default();
         view.set_layout_mode(s.layout);
         view.set_cover_page(s.cover_page);
         view.set_visual_theme(self.effective_theme(), s.brightness, s.contrast);
         self.attach_view_callbacks(&view, id);
         let sw = make_scrolled_view(&view);
-        self.tab_stack.add_named(&sw, Some(&stack_name));
+        let (pane, pane_bar, pane_title, pane_page) = self.build_pane(id);
+        let overlay = gtk::Overlay::builder().child(&sw).vexpand(true).build();
+        let note = gtk::Label::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).wrap(true).css_classes(["dim-label"]).visible(false).build();
+        overlay.add_overlay(&note);
+        pane.append(&overlay);
+        self.panes.add(&pane);
+        self.focus_follows(&overlay, &view, id);
 
         // Build tab widget for the tab bar.
         let tab_widget = gtk::Box::builder()
@@ -127,33 +148,16 @@ impl Window {
         let close_btn = gtk::Button::builder()
             .icon_name("window-close-symbolic")
             .css_classes(["flat", "tab-close"])
+            .focus_on_click(false)
             .tooltip_text("Close tab (Ctrl+W)")
             .valign(gtk::Align::Center)
             .build();
+        let page_tag = gtk::Label::builder().css_classes(["dim-label", "caption"]).visible(false).build();
         tab_widget.append(&tab_label);
+        tab_widget.append(&page_tag);
         tab_widget.append(&close_btn);
 
-        // Left-click activates tab.
-        let click = gtk::GestureClick::builder().button(1).build();
-        let w = self.weak();
-        click.connect_released(move |_, _, _, _| {
-            if let Some(t) = w.upgrade() {
-                t.switch_tab(id);
-            }
-        });
-        tab_widget.add_controller(click);
-
-        // Middle-click closes tab.
-        let mid = gtk::GestureClick::builder().button(2).build();
-        let w = self.weak();
-        mid.connect_released(move |_, _, _, _| {
-            if let Some(t) = w.upgrade() {
-                t.close_tab(id);
-            }
-        });
-        tab_widget.add_controller(mid);
-
-        // Close button closes tab.
+        self.attach_tab_input(&tab_widget, id);
         let w = self.weak();
         close_btn.connect_clicked(move |_| {
             if let Some(t) = w.upgrade() {
@@ -165,9 +169,14 @@ impl Window {
 
         let tab = Tab {
             id,
-            stack_name,
-            sw,
+            pane,
+            pane_bar,
+            pane_title,
+            pane_page,
+            overlay,
+            note,
             view,
+            used: 0,
             key: None,
             name: "New Tab".into(),
             doc_title: None,
@@ -187,20 +196,77 @@ impl Window {
             tts_prompted: false,
             tab_widget,
             tab_label,
+            page_tag,
         };
-        self.st.borrow_mut().tabs.push(tab);
-        self.update_tab_bar_visibility();
-        self.switch_tab(id);
+        {
+            let mut st = self.st.borrow_mut();
+            let at = after.and_then(|a| st.tabs.iter().position(|t| t.id == a)).map_or(st.tabs.len(), |p| p + 1);
+            st.tabs.insert(at, tab);
+        }
+        self.sync_tab_strip(); // a tab next to a split member moves behind the split
         id
+    }
+
+    /// Pane with its header: name, page, "own tab" and close buttons.
+    fn build_pane(self: &Rc<Self>, id: u64) -> (gtk::Box, gtk::Box, gtk::Label, gtk::Label) {
+        let title = gtk::Label::builder().label("New Tab").ellipsize(gtk::pango::EllipsizeMode::Middle).xalign(0.0).hexpand(true).css_classes(["pane-title"]).build();
+        let page = gtk::Label::builder().css_classes(["dim-label", "numeric"]).build();
+        let bar = gtk::Box::builder().spacing(4).css_classes(["pane-bar"]).visible(false).build();
+        bar.append(&title);
+        bar.append(&page);
+        for (icon, tip, action) in [
+            ("view-restore-symbolic", "Move to its own tab", "win.split-out-of"),
+            ("window-close-symbolic", "Close (Ctrl+W)", "win.close-tab-of"),
+        ] {
+            let b = icon_btn(icon, tip);
+            b.add_css_class("flat");
+            b.set_valign(gtk::Align::Center);
+            b.set_focus_on_click(false);
+            b.set_action_target_value(Some(&id.to_variant()));
+            b.set_action_name(Some(action));
+            bar.append(&b);
+        }
+        self.attach_tab_input(&bar, id);
+        let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pane.append(&bar);
+        (pane, bar, title, page)
+    }
+
+    /// Any click in a pane, or moving the keyboard focus into it, makes it the
+    /// active one before the click itself is handled.
+    fn focus_follows(self: &Rc<Self>, content: &gtk::Overlay, view: &PdfView, id: u64) {
+        let click = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let w = self.weak();
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(t) = w.upgrade() {
+                t.switch_tab(id);
+            }
+        });
+        content.add_controller(click);
+        let focus = gtk::EventControllerFocus::new();
+        let (w, v) = (self.weak(), view.downgrade());
+        focus.connect_enter(move |_| {
+            // Wait until GTK is done moving the focus; it may pass through.
+            let (w, v) = (w.clone(), v.clone());
+            glib::idle_add_local_once(move || {
+                if let (Some(t), Some(v)) = (w.upgrade(), v.upgrade())
+                    && v.has_focus()
+                    && t.is_on_screen(id)
+                {
+                    t.switch_tab(id);
+                }
+            });
+        });
+        view.add_controller(focus);
     }
 
     fn attach_view_callbacks(self: &Rc<Self>, view: &PdfView, tab_id: u64) {
         let mut cb = view.callbacks();
         let w = self.weak();
         cb.page_changed = Some(Rc::new(move |p| {
-            if let Some(t) = w.upgrade()
-                && t.active_tab_id() == tab_id
-            {
+            let Some(t) = w.upgrade() else { return };
+            t.sync_page_labels(tab_id, p);
+            if t.active_tab_id() == tab_id {
                 if !t.page_entry.has_focus() {
                     t.page_entry.set_text(&(p + 1).to_string());
                 }
@@ -253,72 +319,47 @@ impl Window {
     pub(super) fn switch_tab(self: &Rc<Self>, id: u64) {
         let _t = Timer::new("switch tab");
         let old_id = self.active_tab_id();
+        let Some(new_view) = self.st.borrow().tab(id).map(|t| t.view.clone()) else { return };
         if old_id == id {
             return;
         }
-        if old_id != 0 {
-            self.save_position_for(old_id);
-        }
-        // Only one tab may drive TTS at a time: stop TTS when switching away from it.
-        if self.st.borrow().tts_tab == Some(old_id) {
-            self.tts.stop();
-            self.st.borrow_mut().tts_tab = None;
-        }
-        let old_view = self.st.borrow().tab(old_id).map(|t| t.view.clone());
-        if let Some(v) = old_view {
-            v.suspend_rendering();
-        }
-
-        let (stack_name, new_view, widgets) = {
+        self.save_position_for(old_id);
+        {
             let mut st = self.st.borrow_mut();
-            let Some(pos) = st.tabs.iter().position(|t| t.id == id) else { return };
+            st.used += 1;
+            let used = st.used;
             st.active_tab = id;
-            let stack_name = st.tabs[pos].stack_name.clone();
-            let new_view = st.tabs[pos].view.clone();
-            let widgets: Vec<(u64, gtk::Box)> = st.tabs.iter().map(|t| (t.id, t.tab_widget.clone())).collect();
-            (stack_name, new_view, widgets)
-        };
-
-        for (tid, w) in widgets {
-            if tid == id {
-                w.add_css_class("active-tab");
-            } else {
-                w.remove_css_class("active-tab");
+            if let Some(tab) = st.tab_mut(id) {
+                tab.used = used;
             }
         }
-
         self.ctx_menu.popdown();
         if self.ctx_menu.parent().is_some() {
             self.ctx_menu.unparent();
         }
         self.ctx_menu.set_parent(&new_view);
 
-        self.tab_stack.set_visible_child_name(&stack_name);
-        new_view.resume_rendering();
-        self.tts.set_view(&new_view);
-        self.tts.set_document(new_view.document());
-
+        self.show_panes();
         self.sync_chrome_to_active_tab();
     }
 
     pub(super) fn sync_chrome_to_active_tab(self: &Rc<Self>) {
-        let (has_doc, name, doc_title, view, loading_vis, loading_text, loading_frac, query, case, word, regex) = {
+        let (key, name, doc_title, view, query, case, word, regex, searched) = {
             let st = self.st.borrow();
             let Some(tab) = st.active() else { return };
             (
-                tab.has_doc(),
+                tab.key.clone(),
                 tab.name.clone(),
                 tab.doc_title.clone(),
                 tab.view.clone(),
-                tab.loading_visible,
-                tab.loading_text.clone(),
-                tab.loading_frac,
                 tab.search.query.clone(),
                 tab.search.case,
                 tab.search.word,
                 tab.search.regex,
+                tab.search.cancel.is_some() || tab.search.error.is_some(),
             )
         };
+        let has_doc = key.is_some();
 
         if has_doc {
             self.title.set_text(&name);
@@ -336,16 +377,6 @@ impl Window {
             self.zoom_btn.set_label("100%");
         }
 
-        self.loading.set_visible(loading_vis);
-        self.loading_label.set_text(&loading_text);
-        if let Some(frac) = loading_frac {
-            self.loading_bar.set_visible(true);
-            self.loading_bar.set_fraction(frac);
-        } else {
-            self.loading_bar.set_visible(false);
-        }
-        self.empty.set_visible(!has_doc && !loading_vis);
-
         // Restore search bar state without triggering a new search.
         self.st.borrow_mut().suppress_search = true;
         if self.search_entry.text().as_str() != query {
@@ -356,34 +387,53 @@ impl Window {
         self.regex_btn.set_active(regex);
         self.st.borrow_mut().suppress_search = false;
         self.show_results();
-
-        // Refresh sidebar for active tab.
-        let (local, password, crop_margins) = {
-            let st = self.st.borrow();
-            st.active()
-                .map(|tab| {
-                    let crop = tab.key.as_deref().map(|k| store::doc(k).crop_margins).unwrap_or(false);
-                    (tab.local.clone(), tab.password.clone(), crop)
-                })
-                .unwrap_or((None, None, false))
-        };
-        self.set_state("crop-margins", crop_margins);
-        if let Some(local) = local {
-            let uri = gio::File::for_path(&local).uri();
-            self.thumbs.load(uri.as_str(), password, view.page_sizes(), view.rotation());
-            self.thumbs.set_current_page(view.current_page());
-        } else {
-            self.thumbs.clear();
+        if !searched && !query.is_empty() {
+            // The find bar was closed and opened again meanwhile.
+            self.start_search();
+            if let Some(tab) = self.st.borrow_mut().active_mut() {
+                tab.search.quiet = true;
+            }
         }
-        self.invalidate_outline();
-        self.sync_sidebar();
-        self.refresh_bookmarks();
-        self.refresh_highlights();
+
+        self.set_state("crop-margins", view.crop_margins());
+        self.sync_sidebar_doc();
         self.update_doc_actions();
         self.update_tts_resume_button();
-        if has_doc {
-            view.grab_focus();
+        view.grab_focus();
+        if self.empty.is_visible() {
+            self.empty.child_focus(gtk::DirectionType::TabForward);
         }
+    }
+
+    /// Fill the sidebar for the active tab. Its lists stay when the previous
+    /// tab showed the same document.
+    fn sync_sidebar_doc(self: &Rc<Self>) {
+        let (key, local, password, view) = {
+            let st = self.st.borrow();
+            let Some(tab) = st.active() else { return };
+            (tab.key.clone(), tab.local.clone(), tab.password.clone(), tab.view.clone())
+        };
+        let same = std::mem::replace(&mut self.st.borrow_mut().sidebar_doc, key.clone()) == key;
+        if same && key.is_some() {
+            self.thumbs.set_rotation(view.rotation());
+            self.mark_current_section();
+        } else {
+            match local.filter(|_| key.is_some()) {
+                Some(l) => self.thumbs.load(gio::File::for_path(&l).uri().as_str(), password, view.page_sizes(), view.rotation()),
+                None => self.thumbs.clear(),
+            }
+            self.invalidate_outline();
+            self.sync_sidebar();
+            self.refresh_bookmarks();
+            self.refresh_highlights();
+        }
+        self.thumbs.set_current_page(view.current_page());
+    }
+
+    /// The active tab got a new document: rebuild the sidebar in any case.
+    pub(super) fn reload_sidebar(self: &Rc<Self>) {
+        self.st.borrow_mut().sidebar_doc = None;
+        self.sync_sidebar_doc();
     }
 
     pub(super) fn close_tab(self: &Rc<Self>, id: u64) {
@@ -392,20 +442,32 @@ impl Window {
             self.win.close();
             return;
         }
-        self.save_position_for(id);
-        self.cancel_loading_for(id);
-        if self.st.borrow().tts_tab == Some(id) {
-            self.tts.stop();
-            self.st.borrow_mut().tts_tab = None;
+        // Another copy that stays open decides which page is remembered.
+        let has_copy = {
+            let st = self.st.borrow();
+            let key = st.tab(id).and_then(|t| t.key.as_ref());
+            key.is_some() && st.tabs.iter().any(|t| t.id != id && t.key.as_ref() == key)
+        };
+        if !has_copy {
+            self.save_position_for(id);
         }
+        self.cancel_loading_for(id);
+        self.unbind_tts(id);
         let is_active = self.active_tab_id() == id;
         if is_active {
             let neighbor = {
                 let st = self.st.borrow();
                 let pos = st.tabs.iter().position(|t| t.id == id).unwrap_or(0);
-                if pos > 0 { st.tabs[pos - 1].id } else { st.tabs[pos + 1].id }
+                let around = [pos.checked_sub(1), Some(pos + 1)].into_iter().flatten().filter_map(|p| st.tabs.get(p)).map(|t| t.id);
+                // Stay in the split view if there is one.
+                let mut around: Vec<u64> = around.collect();
+                around.sort_by_key(|&n| !st.splits.together(id, n));
+                around[0]
             };
+            self.st.borrow_mut().splits.leave(id);
             self.switch_tab(neighbor);
+        } else {
+            self.st.borrow_mut().splits.leave(id);
         }
         let removed = {
             let mut st = self.st.borrow_mut();
@@ -416,10 +478,11 @@ impl Window {
                 c.store(true, Ordering::Relaxed);
             }
             tab.view.shutdown();
-            self.tab_stack.remove(&tab.sw);
+            self.panes.remove(&tab.pane);
             self.tab_strip.remove(&tab.tab_widget);
         }
-        self.update_tab_bar_visibility();
+        self.show_panes();
+        self.keep_focus();
     }
 
     pub(super) fn switch_tab_rel(self: &Rc<Self>, delta: isize) {
@@ -443,25 +506,44 @@ impl Window {
         }
     }
 
-    /// Open any gio::File (local path, file:// or gvfs URI like google-drive://):
-    /// if already open in a tab, switch to it; if the current tab is empty,
-    /// reuse it; otherwise open in a new tab.
+    /// Open a file handed over by the system (local path, file:// or gvfs URI
+    /// like google-drive://). If it is open already, show that tab.
     pub fn open(self: &Rc<Self>, file: gio::File) {
-        let uri = file.uri().to_string();
-        if let Some(existing) = self.st.borrow().find_by_key(&uri) {
-            self.switch_tab(existing);
-            return;
+        let existing = self.st.borrow().find_by_key(&file.uri());
+        match existing {
+            Some(id) => {
+                self.switch_tab(id);
+                self.toast("Already open. Ctrl+Shift+K opens it a second time.");
+            }
+            None => self.open_again(file),
         }
+    }
+
+    /// Open a file chosen inside the application, in the current tab if that
+    /// is empty. A document that is open already gets a second tab.
+    pub(super) fn open_again(self: &Rc<Self>, file: gio::File) {
+        self.save_copies(&file.uri());
         let reuse = self.st.borrow().active().is_some_and(Tab::is_empty);
         let tab_id = if reuse { self.active_tab_id() } else { self.new_tab() };
         self.open_in_specific_tab(tab_id, file);
     }
 
+    /// Remember the page of an open copy of this document, so that the next
+    /// copy starts there.
+    pub(super) fn save_copies(&self, key: &str) {
+        let open = self.st.borrow().find_by_key(key);
+        if let Some(id) = open {
+            self.save_position_for(id);
+        }
+    }
+
     pub(super) fn shutdown_all_tabs(&self) {
         let tabs: Vec<_> = {
             let mut st = self.st.borrow_mut();
-            st.tabs
-                .iter_mut()
+            // Of several copies of a document, the one used last is remembered.
+            let mut tabs: Vec<&mut Tab> = st.tabs.iter_mut().collect();
+            tabs.sort_by_key(|t| t.used);
+            tabs.into_iter()
                 .map(|t| (t.id, t.view.clone(), t.search.cancel.take(), t.load_cancel.take()))
                 .collect()
         };

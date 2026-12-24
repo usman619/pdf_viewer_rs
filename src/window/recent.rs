@@ -97,7 +97,7 @@ pub(super) fn build_recent_widget() -> (gtk::Box, gtk::ListBox) {
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
         .margin_top(16)
-        .width_request(380)
+        .width_request(300)
         .visible(false)
         .build();
     let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);

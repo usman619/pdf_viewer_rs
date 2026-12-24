@@ -90,6 +90,10 @@ pub struct State {
     cur_hit: Option<usize>,
     highlights: Vec<ViewHighlight>,
     selection: Option<Selection>,
+    /// Not the focused pane of a split view: the selection is drawn grey.
+    unfocused: bool,
+    /// Panes on screen; they share the pixel budget.
+    panes: usize,
     tts: Vec<(i32, RectF)>,
     /// The word being spoken, drawn on top of `tts` (the sentence).
     tts_word: Vec<(i32, RectF)>,
@@ -154,6 +158,8 @@ impl Default for State {
             cur_hit: None,
             highlights: vec![],
             selection: None,
+            unfocused: false,
+            panes: 1,
             tts: vec![],
             tts_word: vec![],
             links: HashMap::new(),
@@ -488,7 +494,7 @@ impl PdfView {
                 continue;
             }
             used += st.page_pixels(i, target);
-            if i == last + 1 || used <= PIXEL_BUDGET {
+            if i == last + 1 || used <= PIXEL_BUDGET / st.panes as f64 {
                 keep.push(i);
             }
         }
@@ -1017,6 +1023,16 @@ impl PdfView {
         st.tts = sentence;
         st.tts_word = word;
         drop(st);
+        self.queue_draw();
+    }
+
+    /// Whether this is the focused pane, and how many panes are on screen.
+    pub fn set_pane(&self, focused: bool, panes: usize) {
+        {
+            let mut st = self.st_mut();
+            st.unfocused = !focused;
+            st.panes = panes.max(1);
+        }
         self.queue_draw();
     }
 

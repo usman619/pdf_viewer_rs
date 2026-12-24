@@ -16,11 +16,19 @@ impl Window {
     // ------------------------------------------------------------ opening
 
     pub(super) fn open_dialog(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::builder().title("Open PDF").modal(true).filters(&pdf_filters()).build();
         let w = self.weak();
+        self.pick_file(move |f| {
+            if let Some(t) = w.upgrade() {
+                t.open_again(f);
+            }
+        });
+    }
+
+    pub(super) fn pick_file(&self, chosen: impl Fn(gio::File) + 'static) {
+        let dialog = gtk::FileDialog::builder().title("Open PDF").modal(true).filters(&pdf_filters()).build();
         dialog.open(Some(&self.win), gio::Cancellable::NONE, move |res| {
-            if let (Some(t), Ok(f)) = (w.upgrade(), res) {
-                t.open(f);
+            if let Ok(f) = res {
+                chosen(f);
             }
         });
     }
@@ -30,9 +38,8 @@ impl Window {
     }
 
     pub(super) fn cancel_loading_for(&self, tab_id: u64) {
-        let (is_active, has_doc) = {
+        {
             let mut st = self.st.borrow_mut();
-            let is_active = st.active_tab == tab_id;
             let Some(tab) = st.tab_mut(tab_id) else { return };
             if let Some(c) = tab.load_cancel.take() {
                 c.cancel();
@@ -40,12 +47,8 @@ impl Window {
             tab.load_gen += 1;
             tab.loading_visible = false;
             tab.loading_frac = None;
-            (is_active, tab.has_doc())
-        };
-        if is_active {
-            self.loading.set_visible(false);
-            self.empty.set_visible(!has_doc);
         }
+        self.sync_overlays();
     }
 
     /// All I/O happens off the UI thread; slow mounts are cached locally.
@@ -53,41 +56,30 @@ impl Window {
         self.cancel_loading_for(tab_id);
         let handle = loader::start(file.uri().to_string());
         let key = file.uri().to_string();
-        let (generation, is_active) = {
+        let generation = {
             let mut st = self.st.borrow_mut();
-            let is_active = st.active_tab == tab_id;
             let Some(tab) = st.tab_mut(tab_id) else { return };
             tab.load_gen += 1;
             tab.load_cancel = Some(handle.cancellable.clone());
             tab.loading_text = "Opening…".into();
             tab.loading_frac = None;
-            (tab.load_gen, is_active)
+            tab.load_gen
         };
-        if is_active {
-            self.empty.set_visible(false);
-            self.loading_label.set_text("Opening…");
-            self.loading_bar.set_visible(false);
-        }
+        self.sync_overlays();
         // Only show the overlay if opening takes a noticeable time.
         let w = self.weak();
         glib::timeout_add_local_once(Duration::from_millis(150), move || {
             if let Some(t) = w.upgrade() {
-                let show = {
+                {
                     let mut st = t.st.borrow_mut();
-                    let is_active = st.active_tab == tab_id;
                     if let Some(tab) = st.tab_mut(tab_id)
                         && tab.load_gen == generation
                         && tab.load_cancel.is_some()
                     {
                         tab.loading_visible = true;
-                        is_active
-                    } else {
-                        false
                     }
-                };
-                if show {
-                    t.loading.set_visible(true);
                 }
+                t.sync_overlays();
             }
         });
         let w = self.weak();
@@ -106,11 +98,9 @@ impl Window {
                 match msg {
                     LoadMsg::Status(s) => {
                         if let Some(tab) = t.st.borrow_mut().tab_mut(tab_id) {
-                            tab.loading_text = s.clone();
+                            tab.loading_text = s;
                         }
-                        if is_active {
-                            t.loading_label.set_text(&s);
-                        }
+                        t.sync_overlays();
                     }
                     LoadMsg::Progress { done, total } => {
                         let mb = |b: u64| b as f64 / 1048576.0;
@@ -135,25 +125,19 @@ impl Window {
                             tab.loading_visible = false;
                             tab.loading_frac = None;
                         }
-                        if is_active {
-                            t.loading.set_visible(false);
-                        }
+                        t.sync_overlays();
                         t.finish_open(tab_id, local, name, key.clone(), None);
                         return;
                     }
                     LoadMsg::Failed(e) => {
-                        let has_doc = {
+                        {
                             let mut st = t.st.borrow_mut();
                             let Some(tab) = st.tab_mut(tab_id) else { return };
                             tab.load_cancel = None;
                             tab.loading_visible = false;
                             tab.loading_frac = None;
-                            tab.has_doc()
-                        };
-                        if is_active {
-                            t.loading.set_visible(false);
-                            t.empty.set_visible(!has_doc);
                         }
+                        t.sync_overlays();
                         if e != "Cancelled" {
                             t.toast(&e);
                         }
@@ -175,14 +159,14 @@ impl Window {
                     let Some(t) = w.upgrade() else { return };
                     match pw {
                         Some(pw) => t.finish_open(tab_id, local.clone(), name.clone(), key.clone(), Some(pw)),
-                        None => t.sync_empty_screen(),
+                        None => t.sync_overlays(),
                     }
                 });
                 return;
             }
             Err(e) => {
                 self.toast(&format!("Cannot open “{name}”: {e}"));
-                self.sync_empty_screen();
+                self.sync_overlays();
                 return;
             }
         };
@@ -192,20 +176,15 @@ impl Window {
             let Some(tab) = st.tab(tab_id) else { return };
             (tab.view.clone(), st.active_tab == tab_id)
         };
-        if is_active {
-            self.tts.set_document(Some(doc.clone()));
-        }
+        self.unbind_tts(tab_id);
         self.clear_search_for(tab_id);
         let ds = store::doc(&key);
         let restore = (ds.last_opened > 0).then_some((ds.page, ds.frac));
         view.load(uri.as_str(), password.clone(), doc.clone(), restore, ds.zoom);
         view.set_rotation(ds.rotation);
         view.set_crop_margins(ds.crop_margins);
-        if !is_active {
+        if !self.is_on_screen(tab_id) {
             view.suspend_rendering();
-        } else {
-            self.set_state("crop-margins", ds.crop_margins);
-            self.thumbs.load(uri.as_str(), password.clone(), view.page_sizes(), ds.rotation);
         }
         {
             let mut st = self.st.borrow_mut();
@@ -230,15 +209,17 @@ impl Window {
         });
         self.refresh_recent();
         self.set_tab_title(tab_id, &name, doc_title.as_deref());
+        self.refresh_page_highlights(&key);
+        self.sync_page_labels(tab_id, view.current_page());
+        self.sync_tab_strip();
+        self.sync_overlays();
         if is_active {
+            self.set_state("crop-margins", ds.crop_margins);
             self.page_total.set_text(&format!("/ {}", doc.n_pages()));
             self.page_entry.set_text("1");
-            self.empty.set_visible(false);
-            self.invalidate_outline();
-            self.sync_sidebar();
-            self.refresh_bookmarks();
-            self.refresh_highlights();
+            self.reload_sidebar();
             self.update_doc_actions();
+            self.sync_split_actions();
             self.update_tts_resume_button();
             view.grab_focus();
             if self.search_bar.is_search_mode() && !self.search_entry.text().is_empty() {
@@ -261,24 +242,20 @@ impl Window {
         glib::spawn_future_local(async move {
             let Ok(found) = rx.recv().await else { return };
             let Some(t) = w.upgrade().filter(|_| !found.is_empty()) else { return };
-            let is_active = {
+            let (is_active, key) = {
                 let mut st = t.st.borrow_mut();
                 let is_active = st.active_tab == tab_id;
                 let Some(tab) = st.tab_mut(tab_id).filter(|t| t.load_gen == load_gen) else { return };
                 tab.pdf_highlights = found;
                 tab.ctx_hl = None; // indexes into the old list
-                is_active
+                (is_active, tab.key.clone().unwrap_or_default())
             };
             if is_active {
-                t.refresh_highlights(); // other tabs refresh when switched to
+                t.refresh_highlights();
+            } else {
+                t.refresh_page_highlights(&key);
             }
         });
-    }
-
-    /// Show the start screen unless the active tab has or is loading a document.
-    fn sync_empty_screen(&self) {
-        let empty = self.st.borrow().active().is_some_and(tabs::Tab::is_empty);
-        self.empty.set_visible(empty);
     }
 
     pub(super) fn ask_password(self: &Rc<Self>, retry: bool, done: impl Fn(Option<String>) + 'static) {
