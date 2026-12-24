@@ -1,135 +1,249 @@
-# pdfv — a small, fast PDF viewer for Linux
+<div align="center">
 
-GTK4 + Poppler, written in Rust. Single ~2 MB binary.
+<img src="pdfv.svg" width="112" alt="pdfv icon">
+
+# pdfv
+
+**A fast, lightweight PDF viewer for Linux that can also read to you.**
+
+Split view, dark mode, highlights and natural read-aloud voices, in a single 2 MB binary.<br>
+Written in Rust with GTK 4 and Poppler.
+
+[![Release](https://img.shields.io/github/v/release/usman619/pdf_viewer_rs?color=5b4fe0)](https://github.com/usman619/pdf_viewer_rs/releases/latest)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
+![Rust 2024](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust)
+
+[Features](#features) · [Install](#installation) · [Shortcuts](#keyboard-shortcuts) · [Configuration](#configuration) · [Development](#development)
+
+<img src="docs/screenshots/overview.webp" alt="pdfv in dark mode, with three tabs open, the table of contents in the sidebar and highlighted text on the page">
+
+</div>
 
 ## Features
-- **Smooth scrolling**: mouse wheel is animated; touchpads get native kinetic scrolling. Pages are
-  rendered on background threads into GPU textures, and only pages near the visible ones are kept, within a fixed memory budget.
-- **Zoom**: Ctrl+wheel, pinch, Ctrl +/-, Ctrl+0 (fit width), Ctrl+Alt+0 (100%). Zoom stays anchored at the pointer.
-  While you zoom, existing textures are scaled, then re-rendered sharp once you stop.
-- **Tabs & recent files**: open several PDFs in one window (`Ctrl+T` new tab, `Ctrl+O` open in new tab,
-  `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+1..9` jump, middle-click closes).
-  **Duplicate Tab** (`Ctrl+Shift+K`), or opening the same file again, shows one PDF in several tabs: each copy
-  has its own page, zoom, selection and search, while bookmarks and highlights are shared.
-  Tabs can be reordered by dragging. Background tabs release their render caches and worker threads to keep memory low. Recent documents
-  (up to 20, with Clear) appear on the empty-window screen and in the menu.
-- **Split view**: read two or three tabs side by side. `Ctrl+\` puts the same document next to itself; the split
-  button in the header adds another open tab or a file; or drag a tab onto the left or right half of the page
-  (the tab on screen then shares the window with the tab used before it, or with a copy of itself).
-  - Drag the dividers to resize (double-click for equal widths); drag a pane header to rearrange.
-  - Split tabs are joined in the tab bar. Click a pane or press `F6` / `Shift+F6` to focus it: the toolbar,
-    sidebar, find bar and shortcuts act on the focused pane, the wheel on the one under the pointer.
-    A selection in an unfocused pane turns grey.
-  - Read-aloud keeps going while you work in another pane.
-- **Page layouts & navigation**:
-  - Continuous single column, **two-page book spread** (with optional "cover page alone"), and **single-page**
-    mode — selectable from the View & Comfort popover or main menu and remembered;
-  - **Rotate pages** 90° clockwise/counterclockwise (`Ctrl+R` / `Ctrl+Shift+R`), remembered per document;
-  - **Back / forward jump history** (`Alt+Left` / `Alt+Right` and header buttons) for links, contents,
-    bookmarks, highlights, thumbnails, search hits and page jumps (not ordinary scrolling).
-- **Sidebar** (F9): table of contents (with the section you are reading marked), bookmarks, highlights, lazy **page thumbnail strip**, and clickable
-  **Search Results**.
-- **Find** (Ctrl+F): runs on a background thread starting at the current page, with case, whole-word,
-  and **regular expression** (`.*`) options, Enter / Shift+Enter to move between matches, and a clickable
-  Search Results list in the sidebar with page numbers and context snippets.
-- **Select text** with the mouse (double-click for a word, triple-click for a line); Ctrl+C copies, **Ctrl+H highlights** (in Yellow, Green, Blue, Pink, or Orange —
-  pick the color from the sidebar or context menu, change colors and attach notes to existing highlights),
-  Ctrl+E **searches the web**, Ctrl+F5 **reads the selection aloud**. Right-click for the context menu.
-  Links in the PDF are clickable and show where they lead when you point at them.
-- **Standard PDF highlight annotations**: existing highlight annotations (with their colors and notes) are read
-  from opened PDFs into the sidebar without duplicating ones `pdfv` created, and **Save Copy with Highlights…**
-  (Ctrl+Shift+S) writes a copy containing your highlights as standard PDF annotations visible in other viewers
-  (Evince, Okular, Acrobat) without overwriting the original file.
-- **Bookmarks** (Ctrl+D). Bookmarks, highlights, last position, rotation, crop and zoom are remembered per
-  document in `~/.local/share/pdfv/state.json`, along with the window size and sidebar width.
-- **Reading comfort**:
-  - **Themes** (`Ctrl+I` cycles Light / Sepia / Dark, or choose **Auto (System)** / Light / Sepia / Dark from
-    the menu or popover). Dark mode inverts with hue rotation so images and colored links keep their colors;
-    Auto follows the system color-scheme preference via the XDG Desktop Portal;
-  - **Brightness & contrast** sliders in the View & Comfort popover, applied at draw time via a GPU color
-    matrix with no page re-rendering;
-  - **Auto-crop blank margins** (`Ctrl+Shift+M`), detected off the UI thread and remembered per document.
-- **Read aloud** (F5 = play/pause, Shift+F5 = stop, Ctrl+F5 = read selection only) with Microsoft Edge neural voices. A failed Edge request is retried (5 attempts); if Edge stays unreachable, reading pauses at that sentence and play retries it — the voice never changes behind your back. An offline voice (`piper` if a model is found under `~/.local/share/piper` or `PDFV_PIPER_MODEL`, else `espeak-ng` / `espeak`) is used only when `edge-tts` is not installed at all:
-  - text is cleaned (hyphenation, line breaks) and split at sentence, paragraph and heading boundaries
-    (detected from the page layout); the first chunk is short so speech starts quickly;
-  - upcoming chunks are synthesized in parallel while the current one plays;
-  - **gapless playback**: clips are decoded in-process (MP3 and WAV), Edge's built-in silence padding (~0.2 s before and
-    ~0.9 s after every clip) is trimmed, and the clips are queued back-to-back into **one continuously open
-    audio stream** with natural pauses (~0.15 s between sentences, ~0.33 s after paragraphs). There's no
-    per-sentence player start-up, which matters most on Bluetooth headsets;
-  - audio is cached on disk under a **CRC32** key of engine + voice + speed + text, so replaying or going back is instant;
-  - the word being spoken is highlighted inside a lightly shaded sentence (word timing from Edge via a small Python helper using the installed `edge_tts` package; falls back to sentence timing with an old edge-tts, or timing synthesized from sentence length offline); **Follow** (Ctrl+Shift+L)
-    turns auto-scroll to the spoken text on or off;
-  - the last spoken position is remembered per document and offered via **Resume** in the read-aloud bar;
-  - voice and speed can be changed from the read-aloud bar (speaker button in the header).
-- **Google Drive and other network files**: files on gvfs (GNOME Online Accounts → Google Drive),
-  rclone/FUSE, NFS or SMB are streamed into a local cache in 4 MiB sequential reads on a background thread,
-  with a progress bar and Cancel. The UI never blocks. Poppler then reads the local copy, so scrolling never
-  waits on the network. Reopening an unchanged file is instant (cache key = URI + size + mtime; the cache
-  is capped at 2 GiB in `~/.cache/pdfv/docs`).
 
-## Download
-Prebuilt packages for x86_64 Linux are on the [Releases](https://github.com/usman619/pdf_viewer_rs/releases) page:
+### Split view
 
-| Package | For | Install |
+Read two or three documents side by side, or two pages of the same one. Drag the divider to resize the
+panes, and drag a pane's header to move it. The toolbar, sidebar, search and shortcuts follow the pane you
+are working in.
+
+<img src="docs/screenshots/split-view.webp" alt="Two PDFs side by side in split view, with their tabs joined in the tab bar">
+
+To start one, do any of these:
+
+- press <kbd>Ctrl</kbd>+<kbd>\\</kbd> to put the current document next to itself;
+- pick another tab or file from the split button in the toolbar;
+- right-click a tab;
+- drag a tab onto the left or right half of the page.
+
+### Read aloud
+
+Press <kbd>F5</kbd> and pdfv reads from where you are, using Microsoft Edge's neural voices. The spoken word is
+highlighted inside its sentence and the page follows along. Headers, footers and page numbers are skipped, and
+pdfv remembers where you stopped. You can also read only the selected text.
+
+<img src="docs/screenshots/read-aloud.webp" alt="Read-aloud highlighting the spoken word inside the current sentence, with playback controls below the page">
+
+### Highlights, notes and bookmarks
+
+Highlight in five colours and attach notes. Highlights already in a PDF show up too, and
+**Save Copy with Highlights** writes yours as standard annotations that Evince, Okular and Acrobat can display.
+Your original file is never changed.
+
+<img src="docs/screenshots/highlights.webp" alt="Sidebar listing highlights in five colours with notes, next to the highlighted page">
+
+### Search
+
+Search the whole document with match-case, whole-word and regular-expression options. Every match is listed in the
+sidebar with its page number and surrounding text. The window stays responsive even in a 2,000-page document.
+
+<img src="docs/screenshots/search.webp" alt="Searching for a word, with all matches listed in the sidebar and marked on the page">
+
+### Reading comfort
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/reading-comfort.webp" alt="Popover with page layout, theme, brightness and contrast settings"></td>
+<td width="50%"><img src="docs/screenshots/book-layout.webp" alt="Two-page book layout with page thumbnails in the sidebar"></td>
+</tr>
+<tr>
+<td valign="top"><b>Themes.</b> Light, sepia, dark, or matching your system. Dark mode keeps the hues of pictures and coloured text. Brightness and contrast are adjustable.</td>
+<td valign="top"><b>Layouts.</b> Continuous scrolling, two-page book spread or single page, with rotation and automatic cropping of blank margins.</td>
+</tr>
+</table>
+
+### And also
+
+- **Smooth scrolling and zooming.** Zoom stays anchored at the pointer with the wheel, touchpad or a pinch.
+- **Tabs.** Reorder them by dragging, or open the same PDF several times. Each copy has its own page, zoom and
+  search, while bookmarks and highlights are shared.
+- **Navigation.** Table of contents with the current section marked, page thumbnails, clickable links, and
+  back/forward history for jumps.
+- **Picks up where you left off.** Page, zoom, rotation, bookmarks and highlights are remembered for each document.
+- **Network files.** PDFs on Google Drive (through GNOME Online Accounts), SMB, NFS or rclone are copied to a local
+  cache in the background, so a slow connection doesn't freeze the window.
+- **Password-protected PDFs** and a list of recent documents.
+
+## Installation
+
+Download a package for 64-bit x86 from the [latest release](https://github.com/usman619/pdf_viewer_rs/releases/latest):
+
+| Package | Works on | How to run it |
 |---|---|---|
-| `pdfv_<version>_amd64.deb` | Ubuntu 23.10+ / Debian 13+ (needs GTK ≥ 4.12) | `sudo apt install ./pdfv_<version>_amd64.deb` |
-| `pdfv-<version>-x86_64.AppImage` | most distros with glibc ≥ 2.38 (bundles GTK 4 and Poppler) | `chmod +x pdfv-*.AppImage && ./pdfv-*.AppImage` |
-| `pdfv-<version>-x86_64.tar.gz` | plain binary, desktop file and icon | unpack and run `./pdfv` |
+| `pdfv_<version>_amd64.deb` | Ubuntu 23.10+, Debian 13+ | `sudo apt install ./pdfv_<version>_amd64.deb` |
+| `pdfv-<version>-x86_64.AppImage` | most distributions with glibc 2.38+ (GTK 4 and Poppler included) | `chmod +x pdfv-*.AppImage && ./pdfv-*.AppImage` |
+| `pdfv-<version>-x86_64.tar.gz` | systems with GTK 4.12+ and Poppler 23.08+ | unpack, then run `./pdfv` |
 
-Read-aloud needs Microsoft's Edge TTS client on the system in every case: `pipx install edge-tts`
-(or `pip install edge-tts`). Installing a package does not make pdfv the default PDF app.
+Installing pdfv does not make it your default PDF app.
 
-## Build
+### Setting up read-aloud
+
+Read-aloud needs the `edge-tts` command, whichever package you choose:
+
 ```sh
-sudo apt install libgtk-4-dev libpoppler-glib-dev libasound2-dev   # Ubuntu/Debian
-pip install edge-tts                                # for read-aloud
+pipx install edge-tts        # or: pip install edge-tts
+```
+
+> [!NOTE]
+> The neural voices are an online service: the text being read is sent to Microsoft to be turned into speech.
+> Nothing is sent unless you start read-aloud. If `edge-tts` is not installed, pdfv uses an offline voice instead
+> ([Piper](https://github.com/rhasspy/piper) or eSpeak NG, if you have one of them).
+
+### Building from source
+
+You need Rust 1.92 or newer, GTK 4.12+ and Poppler 23.08+.
+
+```sh
+sudo apt install libgtk-4-dev libpoppler-glib-dev libasound2-dev   # Ubuntu / Debian
+git clone https://github.com/usman619/pdf_viewer_rs.git
+cd pdf_viewer_rs
 cargo build --release
 ./target/release/pdfv file.pdf
 ```
 
-## Install (optional: "Open with" in Files, including Google Drive)
+To add it to your applications menu and the "Open With" list:
+
 ```sh
 install -Dm755 target/release/pdfv ~/.local/bin/pdfv
-install -Dm644 pdfv.desktop ~/.local/share/applications/pdfv.desktop
-xdg-mime default pdfv.desktop application/pdf   # make it the default PDF app
+install -Dm644 pdfv.svg ~/.local/share/icons/hicolor/scalable/apps/pdfv.svg
+mkdir -p ~/.local/share/applications
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/pdfv %U|" pdfv.desktop > ~/.local/share/applications/pdfv.desktop
 ```
 
-`edge-tts` is looked up in `$PATH`, then `~/anaconda3/bin`, `~/miniconda3/bin` and `~/.local/bin`.
-You can override this with `PDFV_EDGE_TTS=/path/to/edge-tts`. The web search engine is set by
-`settings.search_url` in the state file.
+If you want pdfv to be the default PDF app, also run `xdg-mime default pdfv.desktop application/pdf`.
+
+## Keyboard shortcuts
+
+Press <kbd>Ctrl</kbd>+<kbd>?</kbd> in the app to see this list.
+
+| Reading | |
+|---|---|
+| `Space`, `Page Up` / `Page Down`, arrows, `J` / `K` | Scroll |
+| `Ctrl`+wheel, pinch, `Ctrl`+`+` / `Ctrl`+`-` | Zoom |
+| `Ctrl`+`0` / `Ctrl`+`Alt`+`0` | Fit width / actual size |
+| `Ctrl`+`L` | Go to page |
+| `Alt`+`Left` / `Alt`+`Right` | Back / forward |
+| `F9` / `F11` | Sidebar / fullscreen |
+| `Ctrl`+`I` | Switch between light, sepia and dark |
+| `Ctrl`+`R` / `Ctrl`+`Shift`+`R` | Rotate clockwise / counterclockwise |
+| `Ctrl`+`Shift`+`M` | Crop blank margins |
+
+| Tabs and split view | |
+|---|---|
+| `Ctrl`+`O` | Open a document |
+| `Ctrl`+`T` / `Ctrl`+`W` | New tab / close tab |
+| `Ctrl`+`Tab` / `Ctrl`+`Shift`+`Tab` | Next / previous tab |
+| `Ctrl`+`1` … `Ctrl`+`9` | Go to tab 1–9 |
+| `Ctrl`+`Shift`+`K` | Duplicate tab |
+| `Ctrl`+`\` | Show the document side by side |
+| `F6` / `Shift`+`F6` | Next / previous pane |
+
+| Search, highlights and read-aloud | |
+|---|---|
+| `Ctrl`+`F` or `/` | Find |
+| `Enter` / `Shift`+`Enter`, or `F3` / `Shift`+`F3` | Next / previous match |
+| Double-click / triple-click | Select a word / a line |
+| `Ctrl`+`C` / `Ctrl`+`H` | Copy / highlight the selection |
+| `Ctrl`+`E` | Search the web for the selection |
+| `Ctrl`+`D` | Bookmark this spot |
+| `Ctrl`+`Shift`+`S` | Save a copy with highlights |
+| `F5` / `Shift`+`F5` | Read aloud: play or pause / stop |
+| `Ctrl`+`F5` | Read only the selection |
+| `Ctrl`+`Shift`+`L` | Turn following the spoken text on or off |
+
+## Configuration
+
+Most settings are changed in the app itself. pdfv keeps its files in two places:
+
+| Location | Contents |
+|---|---|
+| `~/.local/share/pdfv/state.json` | Settings, bookmarks, highlights and reading positions |
+| `~/.cache/pdfv` | Speech audio and local copies of network files (copies are capped at 2 GiB) |
+
+To use another web search engine, change `settings.search_url` in `state.json` while pdfv is closed; `%s` stands for
+the search text.
+
+| Environment variable | Purpose |
+|---|---|
+| `PDFV_EDGE_TTS` | Path to `edge-tts`, if it isn't found automatically |
+| `PDFV_PIPER_MODEL` | Piper voice model for offline read-aloud |
+| `PDFV_DEBUG=1` | Print frame-time, zoom and read-aloud diagnostics |
 
 ## Development
+
 ```sh
-cargo test --release                 # unit tests (text chunking, header/footer detection, layout, store, caches)
-PDFV_TRACK_PDF=file.pdf cargo test --release track_probe -- --ignored --nocapture  # read-aloud tracking probe (network)
-PDFV_TRACK_PDF=file.pdf cargo test --release gap_probe -- --ignored --nocapture    # print the speakable chunks of a PDF
-cargo clippy --release --all-targets # should report no warnings
-scripts/stress.sh file.pdf 25        # X11 only: launch + synthetic scroll/zoom, fails on any crash (needs xdotool)
-PDFV_DEBUG=1 pdfv file.pdf           # frame-time, zoom and read-aloud diagnostics on stderr
+cargo test                                # unit tests
+cargo clippy --all-targets                # should report no warnings
+scripts/stress.sh file.pdf 25             # repeated launch, scroll and zoom (X11, needs xdotool)
+scripts/package.sh                        # build the .deb, AppImage and tar.gz into dist/
 ```
 
-Source layout (`src/`):
-- `main.rs` – application entry.
-- `window/` – main window: `mod.rs` (widgets, actions), `tabs.rs` (multi-tab state & bar), `split.rs` (which tabs share the
-  window, tested), `splitview.rs` (pane container), `panes.rs` (split commands, tab dragging and menus), `recent.rs`
-  (recent documents list & menu), `open.rs` (loading, passwords), `sidebar.rs` (contents / bookmarks /
-  highlights, context menu), `highlights.rs` (color pickers, notes, save-copy), `thumbs.rs` (lazy page
-  thumbnail strip), `comfort.rs` (layout & reading comfort popover), `theme.rs` (XDG portal auto theme),
-  `search.rs` (find), `results.rs` (regex matching & virtualised sidebar results list).
-- `view/` – the document canvas: `layout.rs` (pure page-layout math, tested), `motion.rs` (scroll and zoom
-  animation), `draw.rs`, `input.rs` (pointer, touch, keyboard), `color.rs` (theme & brightness/contrast
-  matrix, tested), `jumps.rs` (back/forward jump history, tested), `crop.rs` (auto-crop margin detection, tested).
-- `tts/` – read-aloud: `mod.rs` (playback engine), `text.rs` (chunking, header/footer detection, tested),
-  `edge.rs` (edge-tts CLI, CRC32 audio cache, subtitle timing), `offline.rs` (piper / espeak-ng fallback
-  & approximate cue synthesis); `audio.rs` is the gapless audio output (MP3 + WAV decoding).
-- `loader.rs` (network → local cache), `cache.rs` (shared LRU pruning), `highlights.rs` (highlight colors,
-  coordinate math, deduplication), `store.rs` (settings, bookmarks, highlights), `pdf.rs` / `render.rs`
-  (poppler helpers and the render pool shared by pages and thumbnails), `debug.rs` (`PDFV_DEBUG` logging).
+<details>
+<summary><b>Source layout</b></summary>
 
-Release packages (`.deb`, `.AppImage`, `.tar.gz` and checksums in `dist/`) are built with
-`scripts/package.sh`; it downloads `linuxdeploy` and its GTK plugin on first use.
+| Path in `src/` | Responsibility |
+|---|---|
+| `main.rs` | Application entry point |
+| `window/` | Main window: tabs, split view, sidebar, search, thumbnails, themes and dialogs |
+| `view/` | The page canvas: layout, scrolling and zoom, drawing, input, colours, margin cropping |
+| `tts/` | Read-aloud: playback, splitting text into sentences, Edge and offline voices |
+| `audio.rs` | Gapless audio output |
+| `render.rs`, `pdf.rs` | Background page rendering and Poppler helpers |
+| `loader.rs`, `cache.rs` | Copying network files to the local cache, and keeping it within its limit |
+| `highlights.rs`, `store.rs` | Highlight handling, and saved settings and document state |
+
+</details>
+
+<details>
+<summary><b>How it stays fast</b></summary>
+
+- Pages are rendered on background threads. Only those near the visible area are kept, within a fixed memory budget.
+- While you zoom, the pages already drawn are scaled, and then drawn again sharply once you stop.
+- Themes, brightness and contrast are applied while drawing, so changing them needs no new page rendering.
+- Search runs in the background, starting from the current page.
+- Tabs in the background release their rendered pages and worker threads.
+- Upcoming sentences are synthesized while the current one plays, then joined in one continuous audio stream. Speech
+  is cached, so listening again starts at once.
+
+</details>
+
+<details>
+<summary><b>Read-aloud diagnostics</b></summary>
+
+```sh
+# Print the pieces of text a PDF is split into
+PDFV_TRACK_PDF=file.pdf cargo test --release gap_probe -- --ignored --nocapture
+# Check word tracking against the real voice service (uses the network)
+PDFV_TRACK_PDF=file.pdf cargo test --release track_probe -- --ignored --nocapture
+```
+
+</details>
+
+Bug reports and pull requests are welcome on the [issue tracker](https://github.com/usman619/pdf_viewer_rs/issues).
 
 ## License
-pdfv is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE)
-(GPL-3.0-or-later). It links against Poppler, which is GPL-licensed as well.
+
+pdfv is free software under the [GNU General Public License v3.0 or later](LICENSE). It builds on
+[Poppler](https://poppler.freedesktop.org/), [GTK](https://www.gtk.org/) and
+[edge-tts](https://github.com/rany2/edge-tts).
